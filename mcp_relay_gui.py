@@ -565,6 +565,143 @@ def check_target(host: str, port: int, timeout: float = 2.5) -> tuple[bool, str]
         return False, f"不可达（{exc.errno or exc}）"
 
 
+# ------------------------------------------------------------------ firewall
+FIREWALL_RULE_PREFIX = "MCP Relay Manager"
+
+
+class FirewallCoverage:
+    """Which local ports have an enabled inbound allow rule."""
+
+    def __init__(self, ok: bool = True):
+        self.ok = ok
+        self.any_port = False
+        self.ports: set[int] = set()
+        self.ranges: list[tuple[int, int]] = []
+
+    def covers(self, port: int) -> bool:
+        if not self.ok:
+            return False
+        if self.any_port or port in self.ports:
+            return True
+        return any(start <= port <= end for start, end in self.ranges)
+
+
+def _parse_netsh_rules(text: str) -> FirewallCoverage:
+    """Parse ``netsh advfirewall ... show rule`` output.
+
+    The field labels follow the system UI language — an English console prints
+    "Enabled/LocalPort/Action" while a localized host prints "已启用/本地端口/操作" —
+    so both spellings are matched. Values may also carry full-width spaces.
+    """
+
+    def norm(value: str) -> str:
+        return value.replace("\u3000", " ").strip()
+
+    def field_name(raw: str) -> str | None:
+        key = norm(raw).lower()
+        if key in ("enabled", "已启用"):
+            return "enabled"
+        if key in ("action", "操作"):
+            return "action"
+        if key in ("localport", "本地端口"):
+            return "localport"
+        return None
+
+    rules: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = norm(line)
+        if not stripped:
+            continue
+        if stripped.startswith("Rule Name") or stripped.startswith("规则名称"):
+            if current:
+                rules.append(current)
+            current = {}
+            continue
+        if set(stripped) <= {"-"}:
+            continue
+        if ":" in stripped:
+            key, _, value = stripped.partition(":")
+            name = field_name(key)
+            if name:
+                current[name] = norm(value)
+    if current:
+        rules.append(current)
+
+    coverage = FirewallCoverage(ok=True)
+    for rule in rules:
+        if rule.get("enabled", "").lower() not in ("yes", "是", "true"):
+            continue
+        if rule.get("action", "").lower() not in ("allow", "允许"):
+            continue
+        raw = rule.get("localport", "")
+        for part in (norm(p) for p in raw.split(",")):
+            if not part:
+                continue
+            low = part.lower()
+            if low in ("any", "任何"):
+                coverage.any_port = True
+            elif part.isdigit():
+                coverage.ports.add(int(part))
+            elif "-" in part:
+                left, _, right = part.partition("-")
+                if left.strip().isdigit() and right.strip().isdigit():
+                    coverage.ranges.append((int(left), int(right)))
+                else:
+                    coverage.any_port = True
+    return coverage
+
+
+def scan_inbound_firewall(timeout: float = 8.0) -> FirewallCoverage:
+    """Read enabled inbound allow rules so the GUI can warn about blocked ports.
+
+    ``netsh`` lists every rule in well under a second; the PowerShell
+    firewall cmdlets take minutes because each port filter triggers another
+    rule lookup, so they are deliberately avoided here.
+    """
+    if os.name != "nt":
+        return FirewallCoverage(ok=False)
+    try:
+        result = subprocess.run(
+            ["netsh", "advfirewall", "firewall", "show", "rule", "name=all", "dir=in"],
+            capture_output=True,
+            timeout=timeout,
+        )
+    except Exception:  # noqa: BLE001
+        return FirewallCoverage(ok=False)
+    text = (result.stdout or b"").decode("utf-8", "replace")
+    if not text.strip():
+        return FirewallCoverage(ok=False)
+    return _parse_netsh_rules(text)
+
+
+def open_firewall_ports(ports: list[int], verbose: bool = False) -> tuple[bool, str]:
+    """Create inbound allow rules for ``ports``, elevating through UAC.
+
+    Returns (launched, message). The rules are named after this program so a
+    later scan can tell them apart from the machine's own rules.
+    """
+    if os.name != "nt" or not ports:
+        return False, "没有需要放行的端口"
+    commands = [
+        f"New-NetFirewallRule -DisplayName '{FIREWALL_RULE_PREFIX} {port}' "
+        f"-Direction Inbound -Action Allow -Protocol TCP -LocalPort {port} "
+        f"-RemoteAddress Any -Profile Any -ErrorAction SilentlyContinue | Out-Null"
+        for port in ports
+    ]
+    script = "; ".join(commands)
+    inner = "-NoProfile -NonInteractive -WindowStyle Hidden -Command \"" + script + "\""
+    try:
+        import ctypes
+
+        rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", "powershell.exe", inner, None, 0)
+        if rc > 32:
+            return True, f"已请求管理员权限，为 {', '.join(str(p) for p in ports)} 建立放行规则"
+        return False, "已被取消或无法提升权限（需要管理员确认）"
+    except Exception as exc:  # noqa: BLE001
+        return False, f"调用失败：{exc}"
+
+
 def probe_mcp(listen_host: str, listen_port: int, timeout: float = 8.0) -> tuple[bool, str]:
     """Send an MCP initialize through the relay and report the server name."""
     host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
@@ -707,6 +844,7 @@ class App(tk.Tk):
         self.after(400, self.check_all)
         if autostart:
             self.after(700, self.start_all)
+        self.after(1200, self.check_firewall)
         self._init_tray()
 
     # -- layout
@@ -721,6 +859,7 @@ class App(tk.Tk):
         ttk.Button(toolbar, text="停止", command=self.stop_selected).pack(side="left", padx=6)
         ttk.Button(toolbar, text="测试连通", command=self.test_selected).pack(side="left")
         ttk.Button(toolbar, text="检查端口/目标", command=self.check_all).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="开放防火墙", command=self.open_firewall).pack(side="left", padx=(6, 0))
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
         ttk.Button(toolbar, text="全部停止", command=self.stop_all).pack(side="left", padx=6)
@@ -1010,6 +1149,57 @@ class App(tk.Tk):
             messagebox.showwarning("未启动", "这个中继还没运行，先点「启动」。")
             return
         messagebox.showinfo("测试结果", ("连接成功\n\n" if ok else "失败\n\n") + detail)
+
+    # -- firewall ------------------------------------------------------
+    def check_firewall(self) -> None:
+        """Warn when a listening port has no inbound allow rule."""
+        if os.name != "nt":
+            return
+        ports = [int(cfg["listen_port"]) for cfg in list(self.configs)]
+
+        def worker() -> None:
+            coverage = scan_inbound_firewall()
+            self._firewall_coverage = coverage
+            if not coverage.ok:
+                log_line("防火墙", "读不到防火墙规则，跳过检查（不影响中继本身）")
+                return
+            missing = [p for p in ports if not coverage.covers(p)]
+            if missing:
+                listed = "、".join(str(p) for p in missing)
+                log_line(
+                    "防火墙",
+                    f"这些端口没有入站放行规则：{listed}；本机测试正常但别人可能连不上，可点「开放防火墙」",
+                )
+            else:
+                log_line("防火墙", "监听端口均已有入站放行规则")
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_firewall(self) -> None:
+        if os.name != "nt":
+            messagebox.showinfo("防火墙", "只有 Windows 需要这一步")
+            return
+        coverage = getattr(self, "_firewall_coverage", None)
+        if coverage is None or not coverage.ok:
+            coverage = scan_inbound_firewall()
+        missing = sorted(
+            {int(cfg["listen_port"]) for cfg in self.configs if not coverage.covers(int(cfg["listen_port"]))}
+        )
+        if not missing:
+            messagebox.showinfo("防火墙", "监听端口都已有入站放行规则，无需操作")
+            return
+        if not messagebox.askyesno(
+            "开放防火墙端口",
+            "将为这些端口建立入站放行规则（允许任何来源）：\n\n"
+            + "、".join(str(p) for p in missing)
+            + "\n\n会弹一次管理员权限确认。",
+            parent=self,
+        ):
+            return
+        launched, message = open_firewall_ports(missing)
+        log_line("防火墙", message)
+        if launched:
+            self.after(5000, self.check_firewall)
 
     # -- tray ----------------------------------------------------------
     def _init_tray(self) -> None:
