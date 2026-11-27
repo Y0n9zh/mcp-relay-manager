@@ -1,6 +1,6 @@
 ' Double-click launcher for the MCP Relay Manager (starts every relay too).
 '
-' Same as "启动 MCP 中继管理.vbs" but passes --autostart, so the relays listed in
+' Same as the plain launcher, but passes --autostart, so the relays listed in
 ' relays.json are brought up as soon as the window opens. Handy for a logon
 ' shortcut: the machine comes back with the relays serving.
 '

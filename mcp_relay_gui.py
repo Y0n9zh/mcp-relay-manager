@@ -852,7 +852,18 @@ def self_test(listen_host: str, listen_port: int, token: str = "",
     finally:
         if session:
             try:
-                _mcp_call(host, listen_port, {}, session, token, 3.0)
+                # Close the session the way the spec expects (DELETE), so the
+                # server does not log a malformed request against us.
+                headers = {"mcp-session-id": session}
+                token_value = strip_bearer(token)
+                if token_value:
+                    headers["Authorization"] = f"Bearer {token_value}"
+                conn = HTTPConnection(host, listen_port, timeout=3.0)
+                try:
+                    conn.request("DELETE", "/mcp", headers=headers)
+                    conn.getresponse().read()
+                finally:
+                    conn.close()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1454,6 +1465,9 @@ class App(tk.Tk):
             save_configs(self.configs)
         except Exception:  # noqa: BLE001
             pass
+        # The log is a debugging aid for the current session only, so it does
+        # not linger on disk after the window closes.
+        _clear_logs()
         self.destroy()
 
 
@@ -1475,6 +1489,16 @@ def save_configs(configs: list[dict]) -> None:
             json.dump(configs, handle, ensure_ascii=False, indent=2)
     except OSError:
         pass
+
+
+def _clear_logs() -> None:
+    """Remove the session log and its rotated backup on exit."""
+    for path in (LOG_PATH, LOG_PATH + ".1"):
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
 
 
 def _rotate_log() -> None:
