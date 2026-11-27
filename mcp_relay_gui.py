@@ -81,7 +81,7 @@ DEFAULT_RELAYS = [
         "listen_port": 9019,
         "target_host": "127.0.0.1",
         "target_port": 9000,
-        "allow": "192.168.29.134",
+        "allow": "",
     },
     {
         "name": "Yakit",
@@ -89,7 +89,7 @@ DEFAULT_RELAYS = [
         "listen_port": 9020,
         "target_host": "127.0.0.1",
         "target_port": 11432,
-        "allow": "192.168.29.134",
+        "allow": "",
     },
 ]
 
@@ -737,8 +737,8 @@ class App(tk.Tk):
             "state": ("状态", 80),
         }
         for key, (label, width) in headings.items():
-            self.tree.heading(key, text=label)
-            self.tree.column(key, width=width, anchor="w")
+            self.tree.heading(key, text=label, anchor="center")
+            self.tree.column(key, width=width, anchor="center")
         self.tree.pack(fill="x", padx=10)
         self.tree.bind("<Double-1>", lambda _e: self.edit_relay())
 
