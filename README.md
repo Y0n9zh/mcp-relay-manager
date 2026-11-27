@@ -112,11 +112,19 @@ WantedBy=multi-user.target
 
 ## 图形化管理（同时启用多个）
 
-如果你同时用 Reqable 和 Yakit（或更多桌面工具），一个个开命令行很麻烦。`mcp_relay_gui.py` 提供一个窗口，把每条中继当成一行来管：
+如果你同时用 Reqable 和 Yakit（或更多桌面工具），一个个开命令行很麻烦。`mcp_relay_gui.py` 提供一个窗口，把每条中继当成一行来管。
+
+**启动方式（推荐双击）**：双击目录里的 `启动 MCP 中继管理.vbs`，界面直接出来，**不会弹 CMD 窗口**。
+
+也可以命令行启动（这种方式会带一个控制台）：
 
 ```bash
 python mcp_relay_gui.py
 ```
+
+`mcp_relay_gui.pyw` 是备选入口：Windows 用 `pythonw.exe` 打开 `.pyw`，同样没有控制台，前提是系统里 `.pyw` 关联正常。`.vbs` 不依赖文件关联，所以更稳。
+
+如果启动失败（比如没装 Python 或没加入 PATH），`.vbs` 会弹窗提示，`.pyw` 会把堆栈写进同目录的 `startup-error.log`，不会静默退出。
 
 | 功能 | 说明 |
 | --- | --- |
@@ -294,11 +302,12 @@ Reqable 的 MCP 端点同时只维持**一个**会话。如果某个客户端握
 
 | 文件 | 用途 |
 | --- | --- |
+| `启动 MCP 中继管理.vbs` | **双击启动图形界面，无控制台窗口**（不依赖文件关联） |
+| `mcp_relay_gui.py` | 图形化管理器：多个中继同时启停、端口与目标检测、测试连通、查看日志 |
+| `mcp_relay_gui.pyw` | 备选的无控制台入口（依赖 `.pyw` 文件关联） |
 | `reqable_relay.py` | 中继本体，单文件，仅用标准库，命令行方式 |
-| `mcp_relay_gui.py` | 图形化管理器：多个中继同时启停、测试连通、查看日志 |
 | `start-relay.cmd` | Windows 前台启动器（打开即可改端口和允许来源） |
 | `setup-windows.ps1` | Windows 一键部署：防火墙规则 + 登录自启计划任务 |
-| `run-relay.cmd` | 由 `setup-windows.ps1` 生成，计划任务实际调用的脚本 |
 | `relays.json` | 图形化管理器的配置（自动生成，已忽略） |
 | `relays.log` | 图形化管理器的运行日志（自动生成，已忽略） |
 

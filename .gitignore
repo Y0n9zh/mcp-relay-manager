@@ -26,3 +26,4 @@ gui-test.log
 
 # any stray logs
 *.log
+startup-error.log
