@@ -1,12 +1,12 @@
 @echo off
-REM Reqable MCP relay — foreground launcher for Windows.
+REM MCP Relay Manager — foreground launcher for Windows.
 REM Edit the two variables below to match your setup, then double-click.
 setlocal
 
 set LISTEN_PORT=9019
 set ALLOW=192.168.1.50
 
-REM Reqable's proxy/API port (Settings -> 抓包 -> 代理端口), 9000 by default.
+REM Target MCP port: Reqable 9000 (抓包 -> 代理端口), Yakit 11432.
 set TARGET_PORT=9000
 
 cd /d "%~dp0"
@@ -18,7 +18,7 @@ if not errorlevel 1 (
     exit /b 0
 )
 
-python reqable_relay.py --listen-port %LISTEN_PORT% --target-port %TARGET_PORT% --allow %ALLOW%
+python mcp_relay.py --listen-port %LISTEN_PORT% --target-port %TARGET_PORT% --allow %ALLOW%
 if errorlevel 1 (
     echo.
     echo Relay exited with an error. Check that Python 3.9+ is on PATH ^(python --version^).

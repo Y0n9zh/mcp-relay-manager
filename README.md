@@ -1,43 +1,46 @@
-# Reqable MCP Relay
+# MCP Relay Manager
 
-把 Reqable 的 MCP 端点安全地开放给局域网里的另一台机器（例如装在虚拟机里的 AI Agent 控制台）。
+把桌面工具只监听本机回环的 MCP 端点（Reqable、Yakit 等）安全地开放给局域网里的另一台机器，例如装在虚拟机里的 AI Agent 控制台。
 
-只用 Python 标准库，单文件，无第三方依赖。
+带图形界面，可同时运行多路中继，支持端口占用与目标可达性检测、系统托盘常驻。
+
+只用 Python 标准库（界面用 Tkinter，托盘用 ctypes 调 Win32），无第三方依赖。
 
 ---
 
 ## 它解决什么问题
 
-Reqable 从 3.3 开始提供 HTTP 版 MCP，地址是：
+桌面工具的 MCP 端点几乎都只监听本机回环。两个典型例子：
 
-```
-http://127.0.0.1:9000/mcp
-```
+| 工具 | MCP 地址 | 备注 |
+| --- | --- | --- |
+| Reqable 3.3.0+ | `http://127.0.0.1:9000/mcp` | 与抓包代理同端口，需要访问令牌 |
+| Yakit | `http://127.0.0.1:11432/mcp` | Yakit 运行时的内置 MCP，同样支持 `/sse` |
 
-这个端点有两个限制，导致别的机器直接用不了：
+这类端点有两个限制，导致别的机器直接用不了：
 
-1. **只接受回环连接**。你在虚拟机或另一台电脑上访问 `127.0.0.1:9000`，指的是那台机器自己。
-2. **会校验 `Host` 头**。就算用 `netsh interface portproxy` 把端口转发出去，连接虽然通了，但转发会保留客户端的 `Host`，Reqable 会**一个字节都不回就断开**。
+1. **只接受回环连接**。你在虚拟机或另一台电脑上访问 `127.0.0.1:<port>`，指的是那台机器自己。
+2. **会校验 `Host` 头**。就算用 `netsh interface portproxy` 把端口转发出去，连接虽然通了，但转发会保留客户端的 `Host`，服务端会**一个字节都不回就断开**。
 
 还有一个隐蔽的坑：
 
-3. **响应没有结尾**。Reqable 用 `text/event-stream` 回复，并且发完事件后既不关闭连接、也不写分块终止符。`curl` 能容忍，但 Node / Bun 的 `fetch` 会一直等到超时——这正是很多 Agent 报「连接超时」的原因。
+3. **响应没有结尾**。Reqable 用 `text/event-stream` 回复，发完事件后既不关闭连接、也不写分块终止符。`curl` 能容忍，但 Node / Bun 的 `fetch` 会一直等到超时——这正是很多 Agent 报「连接超时」的原因。
 
 这个中继做了三件事：
 
-- 在局域网地址上监听，把请求转发到 `127.0.0.1:9000`，让最后一跳天然是回环；
-- 转发前把 `Host` 改写成 `127.0.0.1:9000`，Reqable 就会当成本机请求处理；
+- 在局域网地址上监听，把请求转发到 `127.0.0.1:<端口>`，让最后一跳天然是回环；
+- 转发前把 `Host` 改写成回环目标，服务端就会当成本机请求处理；
 - 先把上游响应完整读出来，再带明确的 `Content-Length` 返回，任何客户端都能立刻拿到结尾。
 
 ```
-┌──────────────┐   http://<Windows IP>:9019/mcp   ┌─────────────────────────┐
-│  AI Agent    │ ───────────────────────────────► │  reqable_relay.py       │
-│ (另一台机器) │   Authorization: Bearer <令牌>    │  监听 0.0.0.0:9019      │
+┌──────────────┐   http://<Windows IP>:9020/mcp   ┌─────────────────────────┐
+│  AI Agent    │ ───────────────────────────────► │  mcp_relay.py           │
+│ (另一台机器) │   Authorization: <工具要求时>     │  监听 0.0.0.0:9020      │
 └──────────────┘                                  └───────────┬─────────────┘
-                                                              │ Host: 127.0.0.1:9000
+                                                              │ Host: 127.0.0.1:11432
                                                               ▼
                                                   ┌─────────────────────────┐
-                                                  │  Reqable 127.0.0.1:9000 │
+                                                  │ 目标 MCP 127.0.0.1:11432│
                                                   │  /mcp（仅回环）          │
                                                   └─────────────────────────┘
 ```
@@ -48,12 +51,12 @@ http://127.0.0.1:9000/mcp
 
 | 项目 | 要求 |
 | --- | --- |
-| Reqable | 3.3.0 或更高，且 **设置 → 安全 & 隐私 → API 服务** 已开启 |
-| 访问令牌 | 同一页面点「管理访问令牌」新建，形如 `rePWrq...` |
+| MCP 提供方 | Reqable 3.3.0+（需在 **设置 → 安全 & 隐私 → API 服务** 开启），或 Yakit（运行时自带） |
+| 访问令牌 | 仅当该工具要求时填写，如 Reqable 的「管理访问令牌」，形如 `rePWrq...` |
 | Python | 3.9 及以上，`python --version` 可查 |
 | 网络 | 客户端机器能访问运行中继那台机器的监听端口 |
 
-> Reqable 侧的「**本机监听**」管的是**代理端口**（决定 MuMu 这类外部设备能否用它的代理抓包），和这里的 API/MCP 端点无关。API 端点无论该开关如何都只接受回环连接，所以中继始终是必要的。
+> Reqable 侧的「**本机监听**」管的是**代理端口**（决定 MuMu 这类外部设备能否用它的代理抓包），和 API/MCP 端点无关。API 端点无论该开关如何都只接受回环连接，所以中继始终是必要的。
 
 ---
 
@@ -65,7 +68,7 @@ http://127.0.0.1:9000/mcp
 # 1. 在 Reqable 里确认 API 服务已开启，并新建一个访问令牌
 
 # 2. 直接前台运行，先看它能不能起来
-python reqable_relay.py --listen-port 9019 --target-port 9000 --allow 192.168.1.50
+python mcp_relay.py --listen-port 9019 --target-port 9000 --allow 192.168.1.50
 ```
 
 `--allow` 填客户端机器的 IP（不知道就用 `ipconfig` 在客户端上看）。启动成功会看到：
@@ -81,7 +84,7 @@ python reqable_relay.py --listen-port 9019 --target-port 9000 --allow 192.168.1.
 .\setup-windows.ps1 -Allow 192.168.1.50
 ```
 
-它会：写好 `run-relay.cmd`、添加**只放行指定来源**的防火墙规则、注册登录时启动的计划任务（`Reqable MCP Relay`）。立即启动而不注销：
+它会：写好 `run-relay.cmd`、添加**只放行指定来源**的防火墙规则、注册登录时启动的计划任务（`MCP Relay Manager`）。立即启动而不注销：
 
 ```powershell
 Start-Process -WindowStyle Hidden "$PWD\run-relay.cmd"
@@ -90,18 +93,18 @@ Start-Process -WindowStyle Hidden "$PWD\run-relay.cmd"
 ### Linux / macOS
 
 ```bash
-python3 reqable_relay.py --listen-port 9019 --allow 192.168.1.50
+python3 mcp_relay.py --listen-port 9019 --allow 192.168.1.50
 ```
 
 常驻可以交给 systemd 或 supervisor，参考：
 
 ```ini
 [Unit]
-Description=Reqable MCP Relay
+Description=MCP Relay Manager
 After=network-online.target
 
 [Service]
-ExecStart=/usr/bin/python3 /opt/reqable-mcp-relay/reqable_relay.py --listen-port 9019 --allow 192.168.1.50
+ExecStart=/usr/bin/python3 /opt/reqable-mcp-relay/mcp_relay.py --listen-port 9019 --allow 192.168.1.50
 Restart=on-failure
 
 [Install]
@@ -162,7 +165,7 @@ Windows 下管理器会自动放一个图标到**系统托盘**（Tkinter 没有
 
 没有中继在跑时直接退出，不会打扰你。
 
-需要「关了窗口也不断」的常驻方式，有两种：一是把窗口最小化（上面的「是」）；二是别用界面托管，改用命令行进程自己跑，例如 `python reqable_relay.py --listen-port 9020 --target-port 11432 --allow <IP>`，或用 `setup-windows.ps1` 注册成登录自启的计划任务——那种方式与界面无关，关界面不影响。
+需要「关了窗口也不断」的常驻方式，有两种：一是把窗口最小化（上面的「是」）；二是别用界面托管，改用命令行进程自己跑，例如 `python mcp_relay.py --listen-port 9020 --target-port 11432 --allow <IP>`，或用 `setup-windows.ps1` 注册成登录自启的计划任务——那种方式与界面无关，关界面不影响。
 
 | 功能 | 说明 |
 | --- | --- |
@@ -345,7 +348,7 @@ Reqable 的 MCP 端点同时只维持**一个**会话。如果某个客户端握
 | `mcp_relay_gui.py` | 图形化管理器：多个中继同时启停、端口与目标检测、测试连通、查看日志 |
 | `tray.py` | 系统托盘实现（ctypes 调 Win32，无需第三方库） |
 | `mcp_relay_gui.pyw` | 备选的无控制台入口（依赖 `.pyw` 文件关联） |
-| `reqable_relay.py` | 中继本体，单文件，仅用标准库，命令行方式 |
+| `mcp_relay.py` | 中继本体，单文件，仅用标准库，命令行方式 |
 | `start-relay.cmd` | Windows 前台启动器（打开即可改端口和允许来源） |
 | `setup-windows.ps1` | Windows 一键部署：防火墙规则 + 登录自启计划任务 |
 | `relays.json` | 图形化管理器的配置（自动生成，已忽略） |

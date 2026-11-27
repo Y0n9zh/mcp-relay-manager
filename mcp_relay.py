@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Reqable MCP relay — expose Reqable's loopback-only MCP endpoint to a LAN host.
+"""MCP Relay Manager — expose a loopback-only MCP endpoint to a LAN host.
 
 Why this exists
 ---------------
-Reqable 3.2+ ships an MCP server, and from 3.3 it also serves MCP over HTTP at
+Desktop tools (Reqable 3.3+, Yakit) serve MCP over HTTP on a loopback address,
 ``http://127.0.0.1:<port>/mcp`` (the port defaults to Reqable's ``proxyPort``,
 9000). That endpoint answers **loopback callers only**, and it also rejects a
 request whose ``Host`` header is not loopback. Two consequences:
@@ -26,9 +26,9 @@ can consume.
 
 Quick start
 -----------
-    python reqable_relay.py                                  # 0.0.0.0:9019 -> 127.0.0.1:9000
-    python reqable_relay.py --allow 192.168.1.50             # only that caller
-    python reqable_relay.py --listen-port 9019 --target-port 9000
+    python mcp_relay.py                                  # 0.0.0.0:9019 -> 127.0.0.1:9000
+    python mcp_relay.py --allow 192.168.1.50             # only that caller
+    python mcp_relay.py --listen-port 9019 --target-port 9000
 
 Point your MCP client at ``http://<this-host>:9019/mcp`` with the header
 ``Authorization: Bearer <Reqable access token>``. Create the token in Reqable:
