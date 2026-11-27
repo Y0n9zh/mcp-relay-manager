@@ -685,7 +685,7 @@ class RelayDialog(tk.Toplevel):
 
 
 class App(tk.Tk):
-    def __init__(self):
+    def __init__(self, autostart: bool = False):
         super().__init__()
         self.title(APP_TITLE)
         self.geometry("1060x620")
@@ -700,6 +700,8 @@ class App(tk.Tk):
         self._rebuild_rows()
         self.after(200, self._drain_log)
         self.after(400, self.check_all)
+        if autostart:
+            self.after(700, self.start_all)
 
     # -- layout
     def _build_ui(self) -> None:
@@ -1047,7 +1049,8 @@ def save_configs(configs: list[dict]) -> None:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO)
-    app = App()
+    autostart = "--autostart" in sys.argv[1:]
+    app = App(autostart=autostart)
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.mainloop()
     return 0
