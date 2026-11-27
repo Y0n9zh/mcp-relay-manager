@@ -748,6 +748,14 @@ def open_firewall_ports(ports: list[int], verbose: bool = False) -> tuple[bool, 
         return False, f"调用失败：{exc}"
 
 
+def strip_bearer(token: str) -> str:
+    """Return just the credential: the Bearer scheme is added automatically."""
+    value = (token or "").strip()
+    if value.lower().startswith("bearer "):
+        value = value[7:].strip()
+    return value
+
+
 def _mcp_call(host: str, port: int, payload: dict, session: str | None,
               token: str, timeout: float) -> tuple[int, dict | None, str | None, str]:
     """POST one JSON-RPC message and return (status, json, session, raw)."""
@@ -755,8 +763,9 @@ def _mcp_call(host: str, port: int, payload: dict, session: str | None,
         "Content-Type": "application/json",
         "Accept": "application/json, text/event-stream",
     }
+    token = strip_bearer(token)
     if token:
-        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+        headers["Authorization"] = f"Bearer {token}"
     if session:
         headers["mcp-session-id"] = session
     conn = HTTPConnection(host, port, timeout=timeout)
@@ -921,7 +930,7 @@ class RelayDialog(tk.Toplevel):
             ("MCP 地址", "target_host", "工具自己监听的地址，通常是 127.0.0.1"),
             ("MCP 端口", "target_port", "Reqable 9000 / Yakit 11432"),
             ("访问来源", "allow", "允许哪些 IP 访问，逗号分隔；留空 = 任何人，本机始终放行"),
-            ("测试令牌", "probe_token", "可选，仅用于启动自检；Reqable 需要它才能验证"),
+            ("测试令牌", "probe_token", "只填令牌本身，Bearer 会自动补上；可选，仅用于自检"),
         ]
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -969,7 +978,7 @@ class RelayDialog(tk.Toplevel):
             "target_host": host,
             "target_port": target_port,
             "allow": allow_raw,
-            "probe_token": self.vars["probe_token"].get().strip(),
+            "probe_token": strip_bearer(self.vars["probe_token"].get()),
         }
         self.destroy()
 
