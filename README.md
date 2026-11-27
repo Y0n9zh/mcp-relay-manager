@@ -1,0 +1,264 @@
+# Reqable MCP Relay
+
+把 Reqable 的 MCP 端点安全地开放给局域网里的另一台机器（例如装在虚拟机里的 AI Agent 控制台）。
+
+只用 Python 标准库，单文件，无第三方依赖。
+
+---
+
+## 它解决什么问题
+
+Reqable 从 3.3 开始提供 HTTP 版 MCP，地址是：
+
+```
+http://127.0.0.1:9000/mcp
+```
+
+这个端点有两个限制，导致别的机器直接用不了：
+
+1. **只接受回环连接**。你在虚拟机或另一台电脑上访问 `127.0.0.1:9000`，指的是那台机器自己。
+2. **会校验 `Host` 头**。就算用 `netsh interface portproxy` 把端口转发出去，连接虽然通了，但转发会保留客户端的 `Host`，Reqable 会**一个字节都不回就断开**。
+
+还有一个隐蔽的坑：
+
+3. **响应没有结尾**。Reqable 用 `text/event-stream` 回复，并且发完事件后既不关闭连接、也不写分块终止符。`curl` 能容忍，但 Node / Bun 的 `fetch` 会一直等到超时——这正是很多 Agent 报「连接超时」的原因。
+
+这个中继做了三件事：
+
+- 在局域网地址上监听，把请求转发到 `127.0.0.1:9000`，让最后一跳天然是回环；
+- 转发前把 `Host` 改写成 `127.0.0.1:9000`，Reqable 就会当成本机请求处理；
+- 先把上游响应完整读出来，再带明确的 `Content-Length` 返回，任何客户端都能立刻拿到结尾。
+
+```
+┌──────────────┐   http://<Windows IP>:9019/mcp   ┌─────────────────────────┐
+│  AI Agent    │ ───────────────────────────────► │  reqable_relay.py       │
+│ (另一台机器) │   Authorization: Bearer <令牌>    │  监听 0.0.0.0:9019      │
+└──────────────┘                                  └───────────┬─────────────┘
+                                                              │ Host: 127.0.0.1:9000
+                                                              ▼
+                                                  ┌─────────────────────────┐
+                                                  │  Reqable 127.0.0.1:9000 │
+                                                  │  /mcp（仅回环）          │
+                                                  └─────────────────────────┘
+```
+
+---
+
+## 前置条件
+
+| 项目 | 要求 |
+| --- | --- |
+| Reqable | 3.3.0 或更高，且 **设置 → 安全 & 隐私 → API 服务** 已开启 |
+| 访问令牌 | 同一页面点「管理访问令牌」新建，形如 `rePWrq...` |
+| Python | 3.9 及以上，`python --version` 可查 |
+| 网络 | 客户端机器能访问运行中继那台机器的监听端口 |
+
+> Reqable 侧的「**本机监听**」管的是**代理端口**（决定 MuMu 这类外部设备能否用它的代理抓包），和这里的 API/MCP 端点无关。API 端点无论该开关如何都只接受回环连接，所以中继始终是必要的。
+
+---
+
+## 快速开始
+
+### Windows
+
+```powershell
+# 1. 在 Reqable 里确认 API 服务已开启，并新建一个访问令牌
+
+# 2. 直接前台运行，先看它能不能起来
+python reqable_relay.py --listen-port 9019 --target-port 9000 --allow 192.168.1.50
+```
+
+`--allow` 填客户端机器的 IP（不知道就用 `ipconfig` 在客户端上看）。启动成功会看到：
+
+```
+2026-01-01T10:00:00 INFO allowed callers: 192.168.1.50/32
+2026-01-01T10:00:00 INFO listening on 0.0.0.0:9019 -> 127.0.0.1:9000 (Host rewritten)
+```
+
+要长期运行并开机自启，用管理员 PowerShell 跑一次安装脚本：
+
+```powershell
+.\setup-windows.ps1 -Allow 192.168.1.50
+```
+
+它会：写好 `run-relay.cmd`、添加**只放行指定来源**的防火墙规则、注册登录时启动的计划任务（`Reqable MCP Relay`）。立即启动而不注销：
+
+```powershell
+Start-Process -WindowStyle Hidden "$PWD\run-relay.cmd"
+```
+
+### Linux / macOS
+
+```bash
+python3 reqable_relay.py --listen-port 9019 --allow 192.168.1.50
+```
+
+常驻可以交给 systemd 或 supervisor，参考：
+
+```ini
+[Unit]
+Description=Reqable MCP Relay
+After=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 /opt/reqable-mcp-relay/reqable_relay.py --listen-port 9019 --allow 192.168.1.50
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+```
+
+---
+
+## 接入客户端
+
+以「哨兵 / 全链哨兵」这类支持 HTTP MCP 的控制台为例，在 **设置 → MCP → 添加** 里填：
+
+| 字段 | 值 |
+| --- | --- |
+| 名称 | `reqable` |
+| 传输方式 | **HTTP（远程 streamable HTTP）** |
+| URL | `http://192.168.1.10:9019/mcp`（换成运行中继那台机器的地址） |
+| 请求头 | `Authorization: Bearer <你的访问令牌>` |
+| 暴露方式 | `codemode`（按需检索工具）或 `direct`（直接进工具列表） |
+
+Claude Desktop、Cursor、Cline 等使用 `mcpServers` 配置的客户端：
+
+```json
+{
+  "mcpServers": {
+    "reqable": {
+      "type": "http",
+      "url": "http://192.168.1.10:9019/mcp",
+      "headers": {
+        "Authorization": "Bearer 你的访问令牌"
+      }
+    }
+  }
+}
+```
+
+保存后建议**新建或重建一次会话**，让工具列表重新加载。
+
+---
+
+## 验证
+
+不接客户端也能先确认链路通不通。把地址和令牌替换掉：
+
+```bash
+curl -s -D - -o /dev/null \
+     -X POST http://192.168.1.10:9019/mcp \
+     -H "Authorization: Bearer <令牌>" \
+     -H "Content-Type: application/json" \
+     -H "Accept: application/json, text/event-stream" \
+     -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"probe","version":"1"}}}'
+```
+
+期望结果：`HTTP/1.1 200`，响应头里有 `mcp-session-id`，响应体是一段 SSE：
+
+```
+event: message
+data: {"jsonrpc":"2.0","id":1,"result":{"serverInfo":{"name":"reqable-mcp",...
+```
+
+再确认工具能真正调用（把上一步拿到的 session id 填进去）：
+
+```bash
+curl -s -X POST http://192.168.1.10:9019/mcp \
+  -H "Authorization: Bearer <令牌>" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -H "mcp-session-id: <上一步的 session id>" \
+  -d '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"tab_list","arguments":{}}}'
+```
+
+期望看到类似 `{"tabs":[{"id":"live","type":"captureLive","name":"调试列表"}]}` 的真实数据。
+
+---
+
+## 参数
+
+| 参数 | 环境变量 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--listen-host` | `RELAY_LISTEN_HOST` | `0.0.0.0` | 监听地址 |
+| `--listen-port` | `RELAY_LISTEN_PORT` | `9019` | 监听端口 |
+| `--target-host` | `RELAY_TARGET_HOST` | `127.0.0.1` | Reqable 所在地址，保持回环 |
+| `--target-port` | `RELAY_TARGET_PORT` | `9000` | Reqable 的代理端口（MCP 与代理同端口） |
+| `--allow` | `RELAY_ALLOW` | 空（任何人） | 允许的来源 IP/CIDR，可重复或逗号分隔 |
+| `--log-level` | `RELAY_LOG_LEVEL` | `INFO` | `DEBUG` / `INFO` / `WARNING` / `ERROR` |
+
+`--target-port` 要和 Reqable 的代理端口一致（设置 → 抓包 → 代理端口，默认 9000）。它**不会像旧版 REST API 那样每次重启换端口**，所以填一次即可。
+
+---
+
+## 常见问题
+
+**连接超时**
+
+先分清是哪一段：
+
+1. 客户端 → 中继：在客户端上 `curl -v http://<IP>:9019/mcp`，看是否 `Connected`。连不上就是防火墙或 `--allow` 的问题（中继对不在白名单的来源返回 403）。
+2. 中继 → Reqable：中继日志里出现 `cannot reach 127.0.0.1:9000` 或 `reqable upstream unavailable`，说明 Reqable 没开、或端口不对。
+3. Reqable 收到了但不回：见下面「Reqable 卡死」。
+
+**Reqable 卡死（最典型的坑）**
+
+Reqable 的 MCP 端点同时只维持**一个**会话。如果某个客户端握手到一半就断开（例如把超时调得很短、或者手工 `curl` 后直接 Ctrl+C），它会卡住：端口还在监听、TCP 也能连上，但**任何请求都不再回应**，卡久了还可能崩溃。
+
+恢复办法：在 Reqable 里把「API 服务」开关关一下再打开，或重启 Reqable。
+
+所以：测试时请让客户端正常走完会话（MCP 客户端会自动发 `DELETE` 结束）。用 `curl` 手工探测后，最好也发一次 `DELETE`，或者干脆重启一次 Reqable 再正式接入。
+
+**403 forbidden: caller not allowed**
+
+来源 IP 不在 `--allow` 里。注意有些环境下连接会经由宿主代理转发，到达中继时的源地址可能是宿主机自己（例如 `192.168.1.10`），把它一起加进去：
+
+```
+--allow 192.168.192.50,192.168.1.10
+```
+
+**Route not found**
+
+说明连到的是老版本的 REST 接口（`/tab/list` 之类），不是 `/mcp`。确保 URL 以 `/mcp` 结尾。
+
+**上游突然全部超时，之前是好的**
+
+先看 Reqable 是否还在运行、9000 是否有监听。它崩溃或退出后，中继会返回 502 并写明原因。
+
+---
+
+## 安全建议
+
+- **始终指定 `--allow`**。不填等于任何能连上端口的人都能操作你的 Reqable（读取全部抓包、下发断点与重写规则）。
+- 防火墙规则也应按来源限制；`setup-windows.ps1` 会自动这么做。
+- 访问令牌等于 Reqable 的钥匙：不要提交到版本库、不要贴在聊天里。本项目不保存令牌，令牌由客户端提供。
+- 中继只应在可信网段使用。要跨公网，请套 TLS 反向代理并加认证，而不是直接把端口暴露出去。
+
+---
+
+## 文件说明
+
+| 文件 | 用途 |
+| --- | --- |
+| `reqable_relay.py` | 中继本体，单文件，仅用标准库 |
+| `start-relay.cmd` | Windows 前台启动器（打开即可改端口和允许来源） |
+| `setup-windows.ps1` | Windows 一键部署：防火墙规则 + 登录自启计划任务 |
+| `run-relay.cmd` | 由 `setup-windows.ps1` 生成，计划任务实际调用的脚本 |
+
+---
+
+## 实现要点
+
+- **Host 改写**：转发前强制把 `Host` 设为 `127.0.0.1:<target-port>`，这是让 Reqable 放行的关键。
+- **逐跳头剔除**：`Connection`、`Transfer-Encoding`、`TE` 等不转发，`X-Forwarded-*` 不向上游泄露。
+- **请求体**：支持 `Content-Length` 与 `chunked` 两种。
+- **响应体**：按分帧读取——`chunked` 以终止块结束，缺失终止块时以 2 秒静默收尾；`Content-Length` 按长度读；两者都没有则读到 EOF 或静默。
+- **统一回包**：重新计算 `Content-Length` 并显式 `Connection: close`，让任何客户端都能确定响应结束。
+- **并发**：`ThreadingHTTPServer`，每个连接独立处理，单个客户端异常不影响整体。
+
+---
+
+## 许可
+
+[MIT](LICENSE)
