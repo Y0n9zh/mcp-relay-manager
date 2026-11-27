@@ -569,6 +569,51 @@ def check_target(host: str, port: int, timeout: float = 2.5) -> tuple[bool, str]
 FIREWALL_RULE_PREFIX = "MCP Relay Manager"
 
 
+def firewall_state() -> str:
+    """Return "on", "off" or "unknown" for the host firewall.
+
+    Checking rules on a machine whose firewall is switched off is pointless
+    noise, so the state is read first.
+    """
+    if os.name != "nt":
+        return "unknown"
+    try:
+        raw = subprocess.run(
+            ["netsh", "advfirewall", "show", "allprofiles", "state"],
+            capture_output=True,
+            timeout=8,
+        ).stdout
+    except Exception:  # noqa: BLE001
+        return "unknown"
+    text = (raw or b"").decode("utf-8", "replace")
+
+    states: list[str] = []
+    for line in text.splitlines():
+        stripped = line.replace("\u3000", " ").strip()
+        if not stripped:
+            continue
+        if ":" in stripped:
+            key, _, value = stripped.partition(":")
+        else:
+            # "State                                 OFF" has no colon, unlike the
+            # rule listing, so fall back to splitting on the first run of spaces.
+            parts = stripped.split(None, 1)
+            if len(parts) < 2:
+                continue
+            key, value = parts[0], parts[1]
+        if key.strip().lower() not in ("state", "状态"):
+            continue
+        states.append(value.strip().lower().replace(" ", ""))
+
+    if not states:
+        return "unknown"
+    if all(value in ("off", "关闭", "停用") for value in states):
+        return "off"
+    if any(value in ("on", "启用", "开启") for value in states):
+        return "on"
+    return "unknown"
+
+
 class FirewallCoverage:
     """Which local ports have an enabled inbound allow rule."""
 
@@ -827,12 +872,13 @@ class RelayDialog(tk.Toplevel):
 
 
 class App(tk.Tk):
-    def __init__(self, autostart: bool = False):
+    def __init__(self, autostart: bool = False, firewall_check: bool = True):
         super().__init__()
         self.title(APP_TITLE)
         self.geometry("1060x620")
         self.minsize(940, 480)
 
+        self.firewall_check = firewall_check
         self.instances: dict[str, RelayInstance] = {}
         self.configs: list[dict] = load_configs()
         self.checks: dict[str, dict] = {}
@@ -844,7 +890,8 @@ class App(tk.Tk):
         self.after(400, self.check_all)
         if autostart:
             self.after(700, self.start_all)
-        self.after(1200, self.check_firewall)
+        if self.firewall_check:
+            self.after(1200, self.check_firewall)
         self._init_tray()
 
     # -- layout
@@ -1153,11 +1200,15 @@ class App(tk.Tk):
     # -- firewall ------------------------------------------------------
     def check_firewall(self) -> None:
         """Warn when a listening port has no inbound allow rule."""
-        if os.name != "nt":
+        if os.name != "nt" or not self.firewall_check:
             return
         ports = [int(cfg["listen_port"]) for cfg in list(self.configs)]
 
         def worker() -> None:
+            state = firewall_state()
+            if state == "off":
+                log_line("防火墙", "系统防火墙已关闭，无需端口放行检查")
+                return
             coverage = scan_inbound_firewall()
             self._firewall_coverage = coverage
             if not coverage.ok:
@@ -1178,6 +1229,9 @@ class App(tk.Tk):
     def open_firewall(self) -> None:
         if os.name != "nt":
             messagebox.showinfo("防火墙", "只有 Windows 需要这一步")
+            return
+        if firewall_state() == "off":
+            messagebox.showinfo("防火墙", "系统防火墙当前是关闭状态，不需要放行规则。", parent=self)
             return
         coverage = getattr(self, "_firewall_coverage", None)
         if coverage is None or not coverage.ok:
@@ -1290,8 +1344,11 @@ def save_configs(configs: list[dict]) -> None:
 
 def main() -> int:
     logging.basicConfig(level=logging.INFO)
-    autostart = "--autostart" in sys.argv[1:]
-    app = App(autostart=autostart)
+    args = sys.argv[1:]
+    app = App(
+        autostart="--autostart" in args,
+        firewall_check="--no-firewall-check" not in args,
+    )
     app.protocol("WM_DELETE_WINDOW", app.on_close)
     app.mainloop()
     return 0
