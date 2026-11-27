@@ -107,6 +107,38 @@ def post_check(name: str, result: dict) -> None:
     ui_queue.put((name, result))
 
 
+LOG_REPEAT_WINDOW = 5.0  # identical requests closer than this are folded into one line
+_repeat_lock = threading.Lock()
+_repeat_state: dict[tuple, list] = {}
+
+
+def log_request_log(relay: str, method: str, path: str, code: int,
+                    size: int, caller: str) -> None:
+    """Log a forwarded request, folding bursts of identical ones.
+
+    An SSE client that sees its stream end immediately reconnects in a tight
+    loop; without folding, one such client can write thousands of identical
+    lines an hour and bury everything else.
+    """
+    key = (relay, method, path, code, caller)
+    now = time.time()
+    with _repeat_lock:
+        state = _repeat_state.get(key)
+        if state and now - state[0] < LOG_REPEAT_WINDOW:
+            state[1] += 1
+            return
+        suppressed = state[1] if state else 0
+        _repeat_state[key] = [now, 0]
+        if len(_repeat_state) > 500:
+            _repeat_state.clear()
+            _repeat_state[key] = [now, 0]
+
+    text = f"{method} {path} → {code} ({size}B, 来自 {caller})"
+    if suppressed:
+        text += f"，另有 {suppressed} 次相同请求（已折叠）"
+    log_line(relay, text)
+
+
 # --------------------------------------------------------------------------- core
 class RelayHandler(BaseHTTPRequestHandler):
     """Forward one request to the loopback target and return its whole reply."""
@@ -275,10 +307,7 @@ class RelayHandler(BaseHTTPRequestHandler):
         out.append(b"Connection: close")
         self.wfile.write(b"\r\n".join(out) + b"\r\n\r\n" + payload)
         self.wfile.flush()
-        log_line(
-            self.relay_name,
-            f"{self.command} {self.path} → {code} ({len(payload)}B, 来自 {caller_text(self.client_address[0])})",
-        )
+        log_request_log(self.relay_name, self.command, self.path, code, len(payload), caller_text(self.client_address[0]))
 
     def read_chunked(self, upstream: socket.socket, pending: bytes) -> bytes:
         buffer = bytearray(pending)
