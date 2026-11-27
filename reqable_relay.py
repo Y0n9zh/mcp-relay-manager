@@ -119,6 +119,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         # matches an IPv4 network unless it is unwrapped first.
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
             addr = addr.ipv4_mapped
+        # The host itself is always trusted: it owns this process and any local
+        # probe or health check arrives over loopback.
+        if addr.is_loopback:
+            return True
         return any(addr in net for net in self.allow)
 
     def reject(self, code: int, text: str) -> None:
