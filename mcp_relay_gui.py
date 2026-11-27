@@ -915,12 +915,12 @@ class RelayDialog(tk.Toplevel):
 
         rows = [
             ("名称", "name", "例如 Reqable / Yakit，只用于显示"),
-            ("监听地址", "listen_host", "0.0.0.0 表示所有网卡"),
-            ("监听端口", "listen_port", "局域网客户端连接这个端口"),
-            ("目标地址", "target_host", "MCP 服务所在地址，通常是 127.0.0.1"),
-            ("目标端口", "target_port", "Reqable 9000 / Yakit 11432"),
-            ("允许来源", "allow", "逗号分隔的 IP 或网段，留空表示任何人；本机回环始终允许"),
-            ("测试令牌", "probe_token", "可选，仅用于启动后的自检；Reqable 需要它才能验证"),
+            ("对外地址", "listen_host", "局域网客户端连这个地址，0.0.0.0 = 所有网卡"),
+            ("对外端口", "listen_port", "局域网客户端连这个端口"),
+            ("MCP 地址", "target_host", "工具自己监听的地址，通常是 127.0.0.1"),
+            ("MCP 端口", "target_port", "Reqable 9000 / Yakit 11432"),
+            ("访问来源", "allow", "允许哪些 IP 访问，逗号分隔；留空 = 任何人，本机始终放行"),
+            ("测试令牌", "probe_token", "可选，仅用于启动自检；Reqable 需要它才能验证"),
         ]
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -1007,23 +1007,22 @@ class App(tk.Tk):
         ttk.Button(toolbar, text="启动", command=self.start_selected).pack(side="left")
         ttk.Button(toolbar, text="停止", command=self.stop_selected).pack(side="left", padx=6)
         ttk.Button(toolbar, text="测试连通", command=self.test_selected).pack(side="left")
-        ttk.Button(toolbar, text="检查端口/目标", command=self.check_all).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="检查地址", command=self.check_all).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="开放防火墙", command=self.open_firewall).pack(side="left", padx=(6, 0))
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
         ttk.Button(toolbar, text="全部停止", command=self.stop_all).pack(side="left", padx=6)
 
-        columns = ("name", "listen", "port_state", "target", "target_state", "allow", "self_test", "state")
+        columns = ("name", "listen", "target", "target_state", "allow", "self_test", "state")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=8)
         headings = {
-            "name": ("名称", 86),
-            "listen": ("监听地址", 132),
-            "port_state": ("本地端口", 128),
-            "target": ("目标地址", 132),
-            "target_state": ("目标状态", 96),
-            "allow": ("允许来源", 104),
-            "self_test": ("自检", 132),
-            "state": ("状态", 72),
+            "name": ("名称", 96),
+            "listen": ("对外地址", 150),
+            "target": ("MCP 地址", 150),
+            "target_state": ("MCP 状态", 96),
+            "allow": ("访问来源", 120),
+            "self_test": ("自检", 140),
+            "state": ("状态", 90),
         }
         for key, (label, width) in headings.items():
             self.tree.heading(key, text=label, anchor="center")
@@ -1085,15 +1084,20 @@ class App(tk.Tk):
 
     def _row_values(self, cfg: dict) -> tuple:
         instance = self.instances.get(cfg["name"])
-        state = "运行中" if instance and instance.running else "已停止"
         check = self.checks.get(cfg["name"]) or {}
-        port_text = check.get("listen_text") or "未检查"
+        if instance and instance.running:
+            state = "运行中"
+        elif check.get("listen_ok") is False:
+            # A port held by another process is the one conflict worth surfacing
+            # now that the port no longer has a column of its own.
+            state = "端口被占用"
+        else:
+            state = "已停止"
         target_text = check.get("target_text") or "未检查"
         test_text = check.get("self_test") or "—"
         return (
             cfg["name"],
             f"{cfg['listen_host']}:{cfg['listen_port']}",
-            port_text,
             f"{cfg['target_host']}:{cfg['target_port']}",
             target_text,
             cfg["allow"] or "任何人",
@@ -1198,9 +1202,9 @@ class App(tk.Tk):
         merged.update(result)
         self.checks[name] = merged
         if not result.get("target_ok"):
-            log_line(name, f"目标 {self._target_of(name)} 不可达：{result.get('target_text')}")
+            log_line(name, f"MCP 地址 {self._target_of(name)} 不可达：{result.get('target_text')}")
         elif not result.get("listen_ok"):
-            log_line(name, f"监听端口被占用：{result.get('listen_text')}")
+            log_line(name, f"对外端口被占用：{result.get('listen_text')}")
 
     def _target_of(self, name: str) -> str:
         for cfg in self.configs:
@@ -1294,7 +1298,7 @@ class App(tk.Tk):
         if instance.start():
             target_ok, target_detail = check_target(cfg["target_host"], cfg["target_port"])
             if not target_ok:
-                log_line(name, f"目标 {cfg['target_host']}:{cfg['target_port']} 当前不可达（{target_detail}）")
+                log_line(name, f"MCP 地址 {cfg['target_host']}:{cfg['target_port']} 当前不可达（{target_detail}）")
             # A relay that listens is not yet a relay that works: run a real
             # MCP session so the state column reflects actual usability.
             self._run_self_test(cfg)
