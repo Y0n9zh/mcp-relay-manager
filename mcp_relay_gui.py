@@ -32,7 +32,9 @@ import json
 import logging
 import os
 import queue
+import re
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -87,10 +89,15 @@ DEFAULT_RELAYS = [
 ]
 
 log_queue: "queue.Queue[tuple[str, str, float]]" = queue.Queue()
+ui_queue: "queue.Queue[tuple[str, dict]]" = queue.Queue()
 
 
 def log_line(name: str, text: str) -> None:
     log_queue.put((name, text, time.time()))
+
+
+def post_check(name: str, result: dict) -> None:
+    ui_queue.put((name, result))
 
 
 # --------------------------------------------------------------------------- core
@@ -120,6 +127,10 @@ class RelayHandler(BaseHTTPRequestHandler):
         # Dual-stack listeners report IPv4 peers as ::ffff:a.b.c.d.
         if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
             addr = addr.ipv4_mapped
+        # The host itself is always trusted: it owns this process, and the
+        # built-in handshake probe connects over loopback.
+        if addr.is_loopback:
+            return True
         return any(addr in net for net in self.allow)
 
     def reject(self, code: int, text: str) -> None:
@@ -397,6 +408,12 @@ class RelayInstance:
         if self.running:
             return True
         self.error = None
+        listen_host = self.config.get("listen_host", "0.0.0.0")
+        if not listen_port_free(listen_host, self.listen_port):
+            owner = port_owner(self.listen_port)
+            self.error = f"端口 {self.listen_port} 已被占用" + (f"（{owner}）" if owner else "")
+            log_line(self.name, self.error)
+            return False
         allow = parse_allow(self.config.get("allow") or "")
         handler = type(
             "BoundHandler",
@@ -451,6 +468,96 @@ def parse_allow(raw: str) -> list[ipaddress._BaseNetwork]:
             continue
         networks.append(ipaddress.ip_network(item, strict=False))
     return networks
+
+
+# ------------------------------------------------------------------ diagnostics
+def listen_port_free(host: str, port: int) -> bool:
+    """True when nothing already serves ``host:port`` on this machine.
+
+    Binding alone is not enough on Windows: a process bound to 127.0.0.1 only
+    still lets a wildcard bind succeed, so the loopback address is probed too.
+    """
+    family = socket.AF_INET
+    probe_host = host or "0.0.0.0"
+    if probe_host in ("::", "[::]"):
+        family = socket.AF_INET6
+        probe_host = "::"
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        # Windows: SO_REUSEADDR would let us bind a port in use, so never set it.
+        if os.name != "nt":
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((probe_host, port))
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+    # Wildcard/other-interface bind succeeded; a loopback-only listener may
+    # still own the port, which is exactly how Reqable and Yakit bind.
+    for candidate in ("127.0.0.1", "::1"):
+        try:
+            with socket.create_connection((candidate, port), timeout=0.4):
+                return False
+        except OSError:
+            continue
+    return True
+
+
+def port_owner(port: int) -> str:
+    """Best-effort 'pid name' of the process listening on ``port``."""
+    try:
+        if os.name == "nt":
+            out = subprocess.run(
+                ["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=6
+            ).stdout
+            pid = None
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) >= 5 and parts[3].upper() == "LISTENING" and parts[1].endswith(f":{port}"):
+                    pid = parts[4]
+                    break
+            if not pid:
+                return ""
+            tasks = subprocess.run(
+                ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
+                capture_output=True, text=True, timeout=6,
+            ).stdout.strip()
+            name = tasks.split('","')[0].strip('"') if tasks else ""
+            return f"{name} (PID {pid})".strip()
+        out = subprocess.run(["ss", "-ltnp"], capture_output=True, text=True, timeout=6).stdout
+        for line in out.splitlines():
+            if re.search(rf":{port}\s", line) and "users:" in line:
+                match = re.search(r'users:\(\("([^"]+)"', line)
+                return match.group(1) if match else "未知进程"
+        return ""
+    except Exception:  # noqa: BLE001 - diagnostics must never break the UI
+        return ""
+
+
+def check_listen(host: str, port: int) -> tuple[bool, str]:
+    if not 1 <= int(port) <= 65535:
+        return False, "端口非法"
+    if listen_port_free(host, port):
+        return True, "空闲"
+    owner = port_owner(int(port))
+    return False, f"占用：{owner}" if owner else "占用"
+
+
+def check_target(host: str, port: int, timeout: float = 2.5) -> tuple[bool, str]:
+    if not host:
+        return False, "未填写"
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True, "可达"
+    except socket.timeout:
+        return False, "超时"
+    except socket.gaierror:
+        return False, "域名解析失败"
+    except ConnectionRefusedError:
+        return False, "拒绝连接"
+    except OSError as exc:
+        return False, f"不可达（{exc.errno or exc}）"
 
 
 def probe_mcp(listen_host: str, listen_port: int, timeout: float = 8.0) -> tuple[bool, str]:
@@ -525,7 +632,7 @@ class RelayDialog(tk.Toplevel):
             ("监听端口", "listen_port", "局域网客户端连接这个端口"),
             ("目标地址", "target_host", "MCP 服务所在地址，通常是 127.0.0.1"),
             ("目标端口", "target_port", "Reqable 9000 / Yakit 11432"),
-            ("允许来源", "allow", "逗号分隔的 IP 或网段，留空表示任何人"),
+            ("允许来源", "allow", "逗号分隔的 IP 或网段，留空表示任何人；本机回环始终允许"),
         ]
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -581,15 +688,18 @@ class App(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title(APP_TITLE)
-        self.geometry("900x560")
-        self.minsize(760, 440)
+        self.geometry("1060x620")
+        self.minsize(940, 480)
 
         self.instances: dict[str, RelayInstance] = {}
         self.configs: list[dict] = load_configs()
+        self.checks: dict[str, dict] = {}
+        self._checking = False
 
         self._build_ui()
         self._rebuild_rows()
         self.after(200, self._drain_log)
+        self.after(400, self.check_all)
 
     # -- layout
     def _build_ui(self) -> None:
@@ -602,18 +712,21 @@ class App(tk.Tk):
         ttk.Button(toolbar, text="启动", command=self.start_selected).pack(side="left")
         ttk.Button(toolbar, text="停止", command=self.stop_selected).pack(side="left", padx=6)
         ttk.Button(toolbar, text="测试连通", command=self.test_selected).pack(side="left")
+        ttk.Button(toolbar, text="检查端口/目标", command=self.check_all).pack(side="left", padx=(6, 0))
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
         ttk.Button(toolbar, text="全部停止", command=self.stop_all).pack(side="left", padx=6)
 
-        columns = ("name", "listen", "target", "allow", "state")
+        columns = ("name", "listen", "port_state", "target", "target_state", "allow", "state")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=8)
         headings = {
-            "name": ("名称", 120),
-            "listen": ("监听地址", 170),
-            "target": ("目标地址", 170),
-            "allow": ("允许来源", 230),
-            "state": ("状态", 90),
+            "name": ("名称", 100),
+            "listen": ("监听地址", 150),
+            "port_state": ("本地端口", 130),
+            "target": ("目标地址", 150),
+            "target_state": ("目标状态", 120),
+            "allow": ("允许来源", 190),
+            "state": ("状态", 80),
         }
         for key, (label, width) in headings.items():
             self.tree.heading(key, text=label)
@@ -661,41 +774,129 @@ class App(tk.Tk):
                     pass
         except queue.Empty:
             pass
+        try:
+            while True:
+                name, result = ui_queue.get_nowait()
+                if name == "__done__":
+                    self._checking = False
+                else:
+                    self._apply_check(name, result)
+        except queue.Empty:
+            pass
         self._refresh_states()
         self.after(300, self._drain_log)
+
+    def _row_values(self, cfg: dict) -> tuple:
+        instance = self.instances.get(cfg["name"])
+        state = "运行中" if instance and instance.running else "已停止"
+        check = self.checks.get(cfg["name"]) or {}
+        port_text = check.get("listen_text") or "未检查"
+        target_text = check.get("target_text") or "未检查"
+        return (
+            cfg["name"],
+            f"{cfg['listen_host']}:{cfg['listen_port']}",
+            port_text,
+            f"{cfg['target_host']}:{cfg['target_port']}",
+            target_text,
+            cfg["allow"] or "任何人",
+            state,
+        )
 
     def _rebuild_rows(self) -> None:
         for item in self.tree.get_children():
             self.tree.delete(item)
         for index, cfg in enumerate(self.configs):
-            instance = self.instances.get(cfg["name"])
-            state = "运行中" if instance and instance.running else "已停止"
-            self.tree.insert(
-                "",
-                "end",
-                iid=str(index),
-                values=(
-                    cfg["name"],
-                    f"{cfg['listen_host']}:{cfg['listen_port']}",
-                    f"{cfg['target_host']}:{cfg['target_port']}",
-                    cfg["allow"] or "任何人",
-                    state,
-                ),
-            )
+            self.tree.insert("", "end", iid=str(index), values=self._row_values(cfg))
         save_configs(self.configs)
+        self.check_all()
 
     def _refresh_states(self) -> None:
         for index, cfg in enumerate(self.configs):
             iid = str(index)
             if not self.tree.exists(iid):
                 continue
-            instance = self.instances.get(cfg["name"])
-            state = "运行中" if instance and instance.running else "已停止"
-            current = self.tree.item(iid, "values")
-            if current and current[4] != state:
-                self.tree.item(iid, values=(*current[:4], state))
-        running = sum(1 for cfg in self.configs if self.instances.get(cfg["name"], None) and self.instances[cfg["name"]].running)
-        self.status_var.set(f"运行中 {running} / 共 {len(self.configs)} 个中继")
+            values = self._row_values(cfg)
+            if tuple(self.tree.item(iid, "values")) != tuple(str(v) for v in values):
+                self.tree.item(iid, values=values)
+        running = sum(1 for cfg in self.configs if self.instances.get(cfg["name"]) and self.instances[cfg["name"]].running)
+        pending = "  · 检测中…" if self._checking else ""
+        self.status_var.set(f"运行中 {running} / 共 {len(self.configs)} 个中继{pending}")
+
+    # -- diagnostics
+    def check_all(self) -> None:
+        """Probe every listen port and target in the background."""
+        if self._checking or not self.configs:
+            return
+        self._checking = True
+        snapshot = [dict(cfg) for cfg in self.configs]
+
+        def worker() -> None:
+            for cfg in snapshot:
+                name = cfg["name"]
+                running = self.instances.get(name)
+                occupied_by_self = bool(running and running.running)
+                free = True if occupied_by_self else listen_port_free(
+                    cfg.get("listen_host", "0.0.0.0"), int(cfg["listen_port"])
+                )
+                if occupied_by_self:
+                    listen_text = "本程序占用（运行中）"
+                elif free:
+                    listen_text = "空闲"
+                else:
+                    owner = port_owner(int(cfg["listen_port"]))
+                    listen_text = f"占用：{owner}" if owner else "占用"
+                ok, detail = check_target(cfg.get("target_host", "127.0.0.1"), int(cfg["target_port"]))
+                post_check(
+                    name,
+                    {
+                        "listen_ok": free or occupied_by_self,
+                        "listen_text": listen_text,
+                        "target_ok": ok,
+                        "target_text": "可达" if ok else detail,
+                    },
+                )
+            post_check("__done__", {})
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def check_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        self._check_one(self.configs[index])
+
+    def _check_one(self, cfg: dict) -> None:
+        def worker() -> None:
+            free = listen_port_free(cfg.get("listen_host", "0.0.0.0"), int(cfg["listen_port"]))
+            owner = "" if free else port_owner(int(cfg["listen_port"]))
+            ok, detail = check_target(cfg.get("target_host", "127.0.0.1"), int(cfg["target_port"]))
+            post_check(
+                cfg["name"],
+                {
+                    "listen_ok": free,
+                    "listen_text": "空闲" if free else (f"占用：{owner}" if owner else "占用"),
+                    "target_ok": ok,
+                    "target_text": "可达" if ok else detail,
+                },
+            )
+            post_check("__done__", {})
+
+        self._checking = True
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_check(self, name: str, result: dict) -> None:
+        self.checks[name] = result
+        if not result.get("target_ok"):
+            log_line(name, f"目标 {self._target_of(name)} 不可达：{result.get('target_text')}")
+        elif not result.get("listen_ok"):
+            log_line(name, f"监听端口被占用：{result.get('listen_text')}")
+
+    def _target_of(self, name: str) -> str:
+        for cfg in self.configs:
+            if cfg["name"] == name:
+                return f"{cfg['target_host']}:{cfg['target_port']}"
+        return "?"
 
     # -- actions
     def add_relay(self) -> None:
@@ -773,8 +974,14 @@ class App(tk.Tk):
             instance = RelayInstance(cfg)
             self.instances[name] = instance
         if instance.start():
+            target_ok, target_detail = check_target(cfg["target_host"], cfg["target_port"])
+            if not target_ok:
+                log_line(name, f"目标 {cfg['target_host']}:{cfg['target_port']} 当前不可达（{target_detail}）")
             ok, detail = probe_mcp(cfg["listen_host"], cfg["listen_port"])
             log_line(name, ("握手成功：" if ok else "握手未通过：") + detail)
+        else:
+            messagebox.showerror("启动失败", instance.error or "未知错误")
+        self._check_one(cfg)
         self._refresh_states()
 
     def test_selected(self) -> None:

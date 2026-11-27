@@ -23,3 +23,6 @@ relays.json
 relays.log
 relays-roundtrip.json
 gui-test.log
+
+# any stray logs
+*.log
