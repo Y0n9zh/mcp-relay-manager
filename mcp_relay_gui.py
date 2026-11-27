@@ -44,6 +44,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 
+try:  # the tray helper is Windows-only; the GUI works without it
+    from tray import TrayIcon
+except Exception:  # noqa: BLE001
+    TrayIcon = None
+
 APP_TITLE = "MCP Relay Manager"
 CONFIG_NAME = "relays.json"
 LOG_NAME = "relays.log"
@@ -702,6 +707,7 @@ class App(tk.Tk):
         self.after(400, self.check_all)
         if autostart:
             self.after(700, self.start_all)
+        self._init_tray()
 
     # -- layout
     def _build_ui(self) -> None:
@@ -870,14 +876,20 @@ class App(tk.Tk):
 
     def _check_one(self, cfg: dict) -> None:
         def worker() -> None:
-            free = listen_port_free(cfg.get("listen_host", "0.0.0.0"), int(cfg["listen_port"]))
-            owner = "" if free else port_owner(int(cfg["listen_port"]))
+            instance = self.instances.get(cfg["name"])
+            if instance and instance.running:
+                listen_ok, listen_text = True, "本程序占用（运行中）"
+            else:
+                free = listen_port_free(cfg.get("listen_host", "0.0.0.0"), int(cfg["listen_port"]))
+                owner = "" if free else port_owner(int(cfg["listen_port"]))
+                listen_ok = free
+                listen_text = "空闲" if free else (f"占用：{owner}" if owner else "占用")
             ok, detail = check_target(cfg.get("target_host", "127.0.0.1"), int(cfg["target_port"]))
             post_check(
                 cfg["name"],
                 {
-                    "listen_ok": free,
-                    "listen_text": "空闲" if free else (f"占用：{owner}" if owner else "占用"),
+                    "listen_ok": listen_ok,
+                    "listen_text": listen_text,
                     "target_ok": ok,
                     "target_text": "可达" if ok else detail,
                 },
@@ -999,8 +1011,44 @@ class App(tk.Tk):
             return
         messagebox.showinfo("测试结果", ("连接成功\n\n" if ok else "失败\n\n") + detail)
 
+    # -- tray ----------------------------------------------------------
+    def _init_tray(self) -> None:
+        self.tray = None
+        if TrayIcon is None or not TrayIcon.available():
+            return
+        tray = TrayIcon(
+            APP_TITLE,
+            on_show=self.show_window,
+            on_exit=self._really_quit,
+            on_start_all=self.start_all,
+            on_stop_all=self.stop_all,
+        )
+        if tray.add():
+            self.tray = tray
+            log_line("管理器", "已放入系统托盘：双击图标显示窗口，右键菜单可退出")
+        else:
+            log_line("管理器", "托盘图标创建失败，关闭窗口时按普通窗口处理")
+
+    def hide_to_tray(self) -> None:
+        self.withdraw()
+        if self.tray:
+            self.tray.notify(APP_TITLE, "中继仍在运行，双击托盘图标可重新打开窗口")
+
+    def show_window(self) -> None:
+        self.deiconify()
+        self.lift()
+        try:
+            self.focus_force()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # -- close handling ------------------------------------------------
     def on_close(self) -> None:
         running = [name for name, inst in self.instances.items() if inst.running]
+        if self.tray is not None:
+            # A tray icon keeps the relays reachable; closing only hides the window.
+            self.hide_to_tray()
+            return
         if running:
             answer = messagebox.askyesnocancel(
                 "中继仍在运行",
@@ -1019,6 +1067,9 @@ class App(tk.Tk):
         self._really_quit()
 
     def _really_quit(self) -> None:
+        if getattr(self, "tray", None) is not None:
+            self.tray.remove()
+            self.tray = None
         self.stop_all()
         try:
             save_configs(self.configs)
