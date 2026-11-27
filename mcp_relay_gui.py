@@ -52,6 +52,7 @@ except Exception:  # noqa: BLE001
 APP_TITLE = "MCP Relay Manager"
 CONFIG_NAME = "relays.json"
 LOG_NAME = "relays.log"
+AUTO_CHECK_MS = 20_000  # how often the status columns refresh on their own
 
 HOP_BY_HOP = {
     "connection",
@@ -990,6 +991,7 @@ class App(tk.Tk):
         self._rebuild_rows()
         self.after(200, self._drain_log)
         self.after(400, self.check_all)
+        self.after(AUTO_CHECK_MS, self._schedule_auto_check)
         if autostart:
             self.after(700, self.start_all)
         if self.firewall_check:
@@ -1006,8 +1008,7 @@ class App(tk.Tk):
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(toolbar, text="启动", command=self.start_selected).pack(side="left")
         ttk.Button(toolbar, text="停止", command=self.stop_selected).pack(side="left", padx=6)
-        ttk.Button(toolbar, text="测试连通", command=self.test_selected).pack(side="left")
-        ttk.Button(toolbar, text="检查地址", command=self.check_all).pack(side="left", padx=(6, 0))
+        ttk.Button(toolbar, text="重新检测", command=self.recheck_all).pack(side="left", padx=(6, 0))
         ttk.Button(toolbar, text="开放防火墙", command=self.open_firewall).pack(side="left", padx=(6, 0))
         ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
@@ -1198,13 +1199,30 @@ class App(tk.Tk):
         # Merge instead of replacing: the self-test writes its own field and the
         # two arrive independently, so a plain assignment would drop whichever
         # finished first.
-        merged = dict(self.checks.get(name) or {})
+        before = dict(self.checks.get(name) or {})
+        merged = dict(before)
         merged.update(result)
         self.checks[name] = merged
-        if not result.get("target_ok"):
+        # Only report a change. The check now runs on a timer, so logging every
+        # round would bury the log in repeated warnings.
+        if not result.get("target_ok") and before.get("target_ok") is not False:
             log_line(name, f"MCP 地址 {self._target_of(name)} 不可达：{result.get('target_text')}")
-        elif not result.get("listen_ok"):
+        elif result.get("target_ok") and before.get("target_ok") is False:
+            log_line(name, f"MCP 地址 {self._target_of(name)} 已恢复可达")
+        if not result.get("listen_ok") and before.get("listen_ok") is not False:
             log_line(name, f"对外端口被占用：{result.get('listen_text')}")
+
+    def recheck_all(self) -> None:
+        """Refresh every relay's state, then re-run the self-test on the live ones."""
+        self.check_all()
+        for cfg in self.configs:
+            instance = self.instances.get(cfg["name"])
+            if instance and instance.running:
+                self._run_self_test(cfg)
+
+    def _schedule_auto_check(self) -> None:
+        self.check_all()
+        self.after(AUTO_CHECK_MS, self._schedule_auto_check)
 
     def _target_of(self, name: str) -> str:
         for cfg in self.configs:
@@ -1329,45 +1347,6 @@ class App(tk.Tk):
             self.checks.setdefault(name, {})["self_test"] = detail
 
         threading.Thread(target=worker, daemon=True).start()
-
-    def test_selected(self) -> None:
-        index = self.selected_index()
-        if index is None:
-            messagebox.showinfo("提示", "先选中一行")
-            return
-        cfg = self.configs[index]
-        instance = self.instances.get(cfg["name"])
-        if not (instance and instance.running):
-            messagebox.showwarning("未启动", "这个中继还没运行，先点「启动」。")
-            return
-        self._run_self_test(cfg)
-
-        def watch() -> None:
-            text = (self.checks.get(cfg["name"]) or {}).get("self_test", "")
-            if text.startswith("检测中"):
-                self.after(400, watch)
-                return
-            ok = text.startswith("✔")
-            messagebox.showinfo(
-                "自检结果",
-                f"{cfg['name']}\n\n" + ("链路可用\n\n" if ok else "不可用\n\n") + text.lstrip("✔✘ "),
-                parent=self,
-            )
-
-        self.after(600, watch)
-
-    def test_selected(self) -> None:
-        index = self.selected_index()
-        if index is None:
-            messagebox.showinfo("提示", "先选中一行")
-            return
-        cfg = self.configs[index]
-        ok, detail = probe_mcp(cfg["listen_host"], cfg["listen_port"])
-        instance = self.instances.get(cfg["name"])
-        if not ok and not (instance and instance.running):
-            messagebox.showwarning("未启动", "这个中继还没运行，先点「启动」。")
-            return
-        messagebox.showinfo("测试结果", ("连接成功\n\n" if ok else "失败\n\n") + detail)
 
     # -- firewall ------------------------------------------------------
     def check_firewall(self) -> None:
