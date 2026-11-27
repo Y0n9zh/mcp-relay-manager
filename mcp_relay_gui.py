@@ -998,7 +998,30 @@ class App(tk.Tk):
         messagebox.showinfo("测试结果", ("连接成功\n\n" if ok else "失败\n\n") + detail)
 
     def on_close(self) -> None:
+        running = [name for name, inst in self.instances.items() if inst.running]
+        if running:
+            answer = messagebox.askyesnocancel(
+                "中继仍在运行",
+                f"当前有 {len(running)} 个中继在运行：{'、'.join(running)}\n\n"
+                "是：最小化到任务栏，中继继续运行\n"
+                "否：退出并停止全部中继\n"
+                "取消：什么都不做",
+                parent=self,
+            )
+            if answer is None:  # 取消
+                return
+            if answer:  # 最小化，保持服务
+                self.iconify()
+                log_line("管理器", "窗口已最小化，中继继续运行")
+                return
+        self._really_quit()
+
+    def _really_quit(self) -> None:
         self.stop_all()
+        try:
+            save_configs(self.configs)
+        except Exception:  # noqa: BLE001
+            pass
         self.destroy()
 
 
