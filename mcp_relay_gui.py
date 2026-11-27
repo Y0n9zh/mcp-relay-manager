@@ -52,6 +52,7 @@ except Exception:  # noqa: BLE001
 APP_TITLE = "MCP Relay Manager"
 CONFIG_NAME = "relays.json"
 LOG_NAME = "relays.log"
+LOG_MAX_BYTES = 2 * 1024 * 1024  # rotate relays.log past this size
 AUTO_CHECK_MS = 20_000  # how often the status columns refresh on their own
 
 HOP_BY_HOP = {
@@ -856,50 +857,6 @@ def self_test(listen_host: str, listen_port: int, token: str = "",
                 pass
 
 
-def probe_mcp(listen_host: str, listen_port: int, timeout: float = 8.0) -> tuple[bool, str]:
-    """Send an MCP initialize through the relay and report the server name."""
-    host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
-    payload = json.dumps(
-        {
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "relay-gui", "version": "1"},
-            },
-        }
-    ).encode()
-    conn = HTTPConnection(host, listen_port, timeout=timeout)
-    try:
-        conn.request(
-            "POST",
-            "/mcp",
-            body=payload,
-            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
-        )
-        resp = conn.getresponse()
-        raw = resp.read().decode("utf-8", "replace")
-    except Exception as exc:  # noqa: BLE001 - report anything as a failed probe
-        return False, str(exc)
-    finally:
-        conn.close()
-
-    if resp.status != 200:
-        return False, f"HTTP {resp.status}"
-    for line in raw.splitlines():
-        if line.startswith("data:"):
-            raw = line[5:].strip()
-            break
-    try:
-        data = json.loads(raw)
-    except Exception:  # noqa: BLE001
-        return False, "响应不是 JSON"
-    info = (data.get("result") or {}).get("serverInfo") or {}
-    return True, f"{info.get('name', '未知服务')} {info.get('version', '')}".strip()
-
-
 # --------------------------------------------------------------------------- GUI
 class RelayDialog(tk.Toplevel):
     """Add or edit one relay."""
@@ -934,12 +891,28 @@ class RelayDialog(tk.Toplevel):
         ]
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
+        self._entries = {}
         for index, (label, key, hint) in enumerate(rows):
             ttk.Label(body, text=label).grid(row=index, column=0, sticky="w", pady=4)
-            ttk.Entry(body, textvariable=self.vars[key], width=26).grid(
-                row=index, column=1, sticky="ew", pady=4, padx=(8, 8)
+            entry = ttk.Entry(
+                body,
+                textvariable=self.vars[key],
+                width=26,
+                # A token is a credential: hide it by default, with an explicit
+                # reveal for when the user needs to check what was pasted.
+                show="*" if key == "probe_token" else "",
             )
+            entry.grid(row=index, column=1, sticky="ew", pady=4, padx=(8, 8))
+            self._entries[key] = entry
             ttk.Label(body, text=hint, foreground="#777").grid(row=index, column=2, sticky="w")
+            if key == "probe_token":
+                reveal = tk.BooleanVar(value=False)
+                ttk.Checkbutton(
+                    body,
+                    text="显示",
+                    variable=reveal,
+                    command=lambda e=entry, v=reveal: e.configure(show="" if v.get() else "*"),
+                ).grid(row=index, column=3, sticky="w")
         body.columnconfigure(1, weight=1)
 
         buttons = ttk.Frame(body)
@@ -1039,6 +1012,7 @@ class App(tk.Tk):
             self.tree.column(key, width=width, anchor="center")
         self.tree.pack(fill="x", padx=10)
         self.tree.bind("<Double-1>", lambda _e: self.edit_relay())
+        self.tree.bind("<Delete>", lambda _e: self.delete_relay())
 
         log_frame = ttk.LabelFrame(self, text="运行日志", padding=8)
         log_frame.pack(fill="both", expand=True, padx=10, pady=(10, 6))
@@ -1074,6 +1048,7 @@ class App(tk.Tk):
                 name, text, _ts = log_queue.get_nowait()
                 self.append_log(name, text)
                 try:
+                    _rotate_log()
                     with open(LOG_PATH, "a", encoding="utf-8") as handle:
                         handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{name}] {text}\n")
                 except OSError:
@@ -1498,6 +1473,19 @@ def save_configs(configs: list[dict]) -> None:
     try:
         with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
             json.dump(configs, handle, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def _rotate_log() -> None:
+    """Keep relays.log from growing forever: one backup, the oldest dropped."""
+    try:
+        if os.path.getsize(LOG_PATH) < LOG_MAX_BYTES:
+            return
+        backup = LOG_PATH + ".1"
+        if os.path.exists(backup):
+            os.remove(backup)
+        os.replace(LOG_PATH, backup)
     except OSError:
         pass
 
