@@ -15,3 +15,7 @@ venv/
 Thumbs.db
 desktop.ini
 .DS_Store
+
+# extra relay instances
+yakit-relay.log
+run-relay-*.cmd

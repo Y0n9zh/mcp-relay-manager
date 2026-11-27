@@ -115,6 +115,10 @@ class RelayHandler(BaseHTTPRequestHandler):
             addr = ipaddress.ip_address(self.client_address[0])
         except ValueError:
             return False
+        # A dual-stack listener reports IPv4 peers as ::ffff:a.b.c.d, which never
+        # matches an IPv4 network unless it is unwrapped first.
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
         return any(addr in net for net in self.allow)
 
     def reject(self, code: int, text: str) -> None:
