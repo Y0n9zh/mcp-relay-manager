@@ -910,6 +910,7 @@ class RelayDialog(tk.Toplevel):
             "target_host": tk.StringVar(value=data.get("target_host", "127.0.0.1")),
             "target_port": tk.StringVar(value=str(data.get("target_port", ""))),
             "allow": tk.StringVar(value=data.get("allow", "")),
+            "probe_token": tk.StringVar(value=data.get("probe_token", "")),
         }
 
         rows = [
@@ -967,6 +968,7 @@ class RelayDialog(tk.Toplevel):
             "target_host": host,
             "target_port": target_port,
             "allow": allow_raw,
+            "probe_token": self.vars["probe_token"].get().strip(),
         }
         self.destroy()
 
@@ -1223,17 +1225,22 @@ class App(tk.Tk):
             return
         cfg = self.configs[index]
         instance = self.instances.get(cfg["name"])
-        if instance and instance.running:
-            messagebox.showinfo("提示", "请先停止这个中继再修改配置")
-            return
+        was_running = bool(instance and instance.running)
         taken = {c["listen_port"] for i, c in enumerate(self.configs) if i != index}
         dialog = RelayDialog(self, cfg, taken)
         self.wait_window(dialog)
         if not dialog.result:
             return
+        if was_running and instance:
+            instance.stop()
         self.instances.pop(cfg["name"], None)
         self.configs[index] = dialog.result
         self._rebuild_rows()
+        # Editing a running relay is allowed: apply the new settings straight
+        # away instead of forcing the user to stop, edit and start by hand.
+        if was_running:
+            log_line(dialog.result["name"], "配置已更新，自动重启中")
+            self._start(self.configs[index])
 
     def delete_relay(self) -> None:
         index = self.selected_index()
