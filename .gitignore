@@ -19,3 +19,7 @@ desktop.ini
 # extra relay instances
 yakit-relay.log
 run-relay-*.cmd
+relays.json
+relays.log
+relays-roundtrip.json
+gui-test.log

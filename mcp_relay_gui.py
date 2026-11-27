@@ -1,0 +1,824 @@
+#!/usr/bin/env python3
+"""MCP Relay Manager — run several loopback-only MCP servers side by side.
+
+Why this exists
+---------------
+Reqable and Yakit (and most desktop tools) expose their MCP endpoint on
+``127.0.0.1`` only. A console or agent on another machine cannot reach it,
+because ``127.0.0.1`` on that machine is itself, and ``netsh portproxy`` does not
+help: it forwards the connection but keeps the client's ``Host`` header, which
+these servers reject — silently, without sending a byte back.
+
+This tool runs one relay per configured MCP server:
+
+    LAN client ──► 0.0.0.0:<listen_port> ──► 127.0.0.1:<target_port>
+
+Each relay rewrites ``Host`` to the loopback target, strips hop-by-hop headers,
+and reads the whole upstream reply before answering, so that a client which
+waits for a body boundary still gets one (Reqable answers MCP over SSE and then
+leaves the socket open without the chunked terminator).
+
+The GUI lets you keep several of them running at once, each with its own listen
+address, port and caller allow-list. Configuration lives in ``relays.json`` next
+to this script.
+
+Requirements: Python 3.9+ with Tkinter (bundled with the python.org installer).
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import os
+import queue
+import socket
+import sys
+import threading
+import time
+import tkinter as tk
+from http.client import HTTPConnection
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from tkinter import messagebox, ttk
+from tkinter.scrolledtext import ScrolledText
+
+APP_TITLE = "MCP Relay Manager"
+CONFIG_NAME = "relays.json"
+LOG_NAME = "relays.log"
+
+HOP_BY_HOP = {
+    "connection",
+    "keep-alive",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+}
+IDENTITY_HEADERS = {"x-forwarded-for", "x-forwarded-host", "x-forwarded-proto"}
+
+CHUNK = 64 * 1024
+CONNECT_TIMEOUT = 10.0
+READ_TIMEOUT = None
+IDLE_TIMEOUT = 2.0
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, CONFIG_NAME)
+LOG_PATH = os.path.join(BASE_DIR, LOG_NAME)
+
+DEFAULT_RELAYS = [
+    {
+        "name": "Reqable",
+        "listen_host": "0.0.0.0",
+        "listen_port": 9019,
+        "target_host": "127.0.0.1",
+        "target_port": 9000,
+        "allow": "192.168.29.134",
+    },
+    {
+        "name": "Yakit",
+        "listen_host": "0.0.0.0",
+        "listen_port": 9020,
+        "target_host": "127.0.0.1",
+        "target_port": 11432,
+        "allow": "192.168.29.134",
+    },
+]
+
+log_queue: "queue.Queue[tuple[str, str, float]]" = queue.Queue()
+
+
+def log_line(name: str, text: str) -> None:
+    log_queue.put((name, text, time.time()))
+
+
+# --------------------------------------------------------------------------- core
+class RelayHandler(BaseHTTPRequestHandler):
+    """Forward one request to the loopback target and return its whole reply."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "mcp-relay"
+    sys_version = ""
+
+    target_host = "127.0.0.1"
+    target_port = 9000
+    allow: list[ipaddress._BaseNetwork] = []
+    relay_name = "relay"
+
+    def log_message(self, fmt: str, *args) -> None:  # noqa: A003
+        pass  # request logging is done explicitly in proxy()
+
+    # ---- helpers
+    def caller_allowed(self) -> bool:
+        if not self.allow:
+            return True
+        try:
+            addr = ipaddress.ip_address(self.client_address[0])
+        except ValueError:
+            return False
+        # Dual-stack listeners report IPv4 peers as ::ffff:a.b.c.d.
+        if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+            addr = addr.ipv4_mapped
+        return any(addr in net for net in self.allow)
+
+    def reject(self, code: int, text: str) -> None:
+        body = text.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def upstream_headers(self) -> dict[str, str]:
+        headers: dict[str, str] = {}
+        for key, value in self.headers.items():
+            lowered = key.lower()
+            if lowered in HOP_BY_HOP or lowered in IDENTITY_HEADERS:
+                continue
+            headers[key] = value
+        headers["Host"] = f"{self.target_host}:{self.target_port}"
+        return headers
+
+    def read_request_body(self) -> bytes | None:
+        length = self.headers.get("Content-Length")
+        if length is not None:
+            try:
+                remaining = int(length)
+            except ValueError:
+                return b""
+            out: list[bytes] = []
+            while remaining > 0:
+                block = self.rfile.read(min(CHUNK, remaining))
+                if not block:
+                    break
+                out.append(block)
+                remaining -= len(block)
+            return b"".join(out)
+        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+            out = []
+            while True:
+                line = self.rfile.readline(65536)
+                if not line:
+                    break
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    self.rfile.readline(65536)
+                    break
+                out.append(self.rfile.read(size))
+                self.rfile.read(2)
+            return b"".join(out)
+        return None
+
+    # ---- request path
+    def proxy(self) -> None:
+        caller = self.client_address[0]
+        if not self.caller_allowed():
+            log_line(self.relay_name, f"拒绝 {caller}：不在允许列表")
+            self.reject(403, "forbidden: caller not allowed\n")
+            return
+
+        body = self.read_request_body()
+        headers = self.upstream_headers()
+        try:
+            upstream = socket.create_connection(
+                (self.target_host, self.target_port), timeout=CONNECT_TIMEOUT
+            )
+        except OSError as exc:
+            log_line(self.relay_name, f"无法连接目标 {self.target_host}:{self.target_port} — {exc}")
+            self.reject(502, f"upstream unavailable: {exc}\n")
+            return
+
+        upstream.settimeout(READ_TIMEOUT)
+        try:
+            req = f"{self.command} {self.path} {self.request_version}\r\n"
+            req += "".join(f"{k}: {v}\r\n" for k, v in headers.items()) + "\r\n"
+            upstream.sendall(req.encode("latin-1"))
+            if body:
+                upstream.sendall(body)
+            self.relay_response(upstream)
+        except (BrokenPipeError, ConnectionResetError):
+            log_line(self.relay_name, "客户端提前断开")
+        finally:
+            try:
+                upstream.close()
+            except OSError:
+                pass
+
+    # ---- response path
+    def read_head(self, upstream: socket.socket) -> bytes:
+        head = b""
+        while b"\r\n\r\n" not in head:
+            block = upstream.recv(4096)
+            if not block:
+                break
+            head += block
+        return head
+
+    def relay_response(self, upstream: socket.socket) -> None:
+        self.close_connection = True
+        head = self.read_head(upstream)
+        if b"\r\n\r\n" not in head:
+            log_line(self.relay_name, "目标在返回响应头前关闭了连接")
+            self.reject(502, "upstream closed before replying\n")
+            return
+
+        raw_head, _, pending = head.partition(b"\r\n\r\n")
+        lines = raw_head.split(b"\r\n")
+        status_line = lines[0].decode("latin-1")
+        header_lines = [ln for ln in lines[1:] if ln]
+
+        encoding = header_value(header_lines, "transfer-encoding").lower()
+        length_text = header_value(header_lines, "content-length")
+        parts = status_line.split(" ", 2)
+        code = parts[1] if len(parts) > 2 else ""
+        no_body = self.command == "HEAD" or code in ("204", "304")
+
+        if no_body:
+            payload = b""
+        elif "chunked" in encoding:
+            payload = self.read_chunked(upstream, pending)
+        elif length_text.isdigit():
+            payload = self.read_exact(upstream, pending, int(length_text))
+        else:
+            payload = self.read_until_idle(upstream, pending)
+
+        forwarded = [
+            raw
+            for raw in header_lines
+            if raw.split(b":", 1)[0].strip().lower().decode("latin-1")
+            not in HOP_BY_HOP | {"content-length"}
+        ]
+        out = [status_line.encode("latin-1"), *forwarded]
+        out.append(f"Content-Length: {len(payload)}".encode("latin-1"))
+        out.append(b"Connection: close")
+        self.wfile.write(b"\r\n".join(out) + b"\r\n\r\n" + payload)
+        self.wfile.flush()
+        log_line(
+            self.relay_name,
+            f"{self.command} {self.path} → {code} ({len(payload)}B, 来自 {caller_text(self.client_address[0])})",
+        )
+
+    def read_chunked(self, upstream: socket.socket, pending: bytes) -> bytes:
+        buffer = bytearray(pending)
+        body = bytearray()
+        upstream.settimeout(IDLE_TIMEOUT)
+        try:
+            while True:
+                while b"\r\n" not in buffer:
+                    try:
+                        block = upstream.recv(CHUNK)
+                    except socket.timeout:
+                        return bytes(body)
+                    if not block:
+                        return bytes(body)
+                    buffer += block
+                line, _, remainder = bytes(buffer).partition(b"\r\n")
+                try:
+                    size = int(line.split(b";", 1)[0].strip(), 16)
+                except ValueError:
+                    return bytes(body) + remainder
+                if size == 0:
+                    return bytes(body)
+                need = size + 2
+                while len(remainder) < need:
+                    try:
+                        block = upstream.recv(CHUNK)
+                    except socket.timeout:
+                        return bytes(body) + remainder[:size]
+                    if not block:
+                        return bytes(body) + remainder[:size]
+                    remainder += block
+                body += remainder[:size]
+                buffer = bytearray(remainder[need:])
+        finally:
+            upstream.settimeout(READ_TIMEOUT)
+
+    def read_exact(self, upstream: socket.socket, pending: bytes, remaining: int) -> bytes:
+        body = bytearray(pending[:remaining])
+        remaining -= len(body)
+        while remaining > 0:
+            block = upstream.recv(min(CHUNK, remaining))
+            if not block:
+                break
+            body += block
+            remaining -= len(block)
+        return bytes(body)
+
+    def read_until_idle(self, upstream: socket.socket, pending: bytes) -> bytes:
+        body = bytearray(pending)
+        upstream.settimeout(IDLE_TIMEOUT)
+        try:
+            while True:
+                try:
+                    block = upstream.recv(CHUNK)
+                except socket.timeout:
+                    break
+                if not block:
+                    break
+                body += block
+        finally:
+            upstream.settimeout(READ_TIMEOUT)
+        return bytes(body)
+
+    do_GET = proxy
+    do_POST = proxy
+    do_PUT = proxy
+    do_PATCH = proxy
+    do_DELETE = proxy
+    do_HEAD = proxy
+    do_OPTIONS = proxy
+
+
+def header_value(header_lines: list[bytes], name: str) -> str:
+    wanted = name.encode()
+    for raw in header_lines:
+        key, _, value = raw.partition(b":")
+        if key.strip().lower() == wanted:
+            return value.strip().decode("latin-1")
+    return ""
+
+
+def caller_text(raw: str) -> str:
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        return str(addr.ipv4_mapped)
+    return raw
+
+
+class RelayServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class RelayInstance:
+    """One configured relay, startable and stoppable at runtime."""
+
+    def __init__(self, config: dict):
+        self.config = config
+        self.server: RelayServer | None = None
+        self.thread: threading.Thread | None = None
+        self.error: str | None = None
+
+    # -- config accessors
+    @property
+    def name(self) -> str:
+        return self.config.get("name") or "relay"
+
+    @property
+    def listen_port(self) -> int:
+        return int(self.config.get("listen_port") or 0)
+
+    @property
+    def running(self) -> bool:
+        return self.server is not None and self.thread is not None and self.thread.is_alive()
+
+    def describe_listen(self) -> str:
+        return f"{self.config.get('listen_host', '0.0.0.0')}:{self.listen_port}"
+
+    def describe_target(self) -> str:
+        return f"{self.config.get('target_host', '127.0.0.1')}:{self.config.get('target_port')}"
+
+    def describe_allow(self) -> str:
+        allow = (self.config.get("allow") or "").strip()
+        return allow or "任何人"
+
+    # -- lifecycle
+    def start(self) -> bool:
+        if self.running:
+            return True
+        self.error = None
+        allow = parse_allow(self.config.get("allow") or "")
+        handler = type(
+            "BoundHandler",
+            (RelayHandler,),
+            {
+                "target_host": self.config.get("target_host", "127.0.0.1"),
+                "target_port": int(self.config.get("target_port") or 0),
+                "allow": allow,
+                "relay_name": self.name,
+            },
+        )
+        try:
+            server = RelayServer(
+                (self.config.get("listen_host", "0.0.0.0"), self.listen_port), handler
+            )
+        except OSError as exc:
+            self.error = str(exc)
+            log_line(self.name, f"启动失败：{exc}")
+            return False
+
+        server.timeout = 0.5
+        self.server = server
+        self.thread = threading.Thread(target=server.serve_forever, daemon=True)
+        self.thread.start()
+        log_line(
+            self.name,
+            f"已启动 {self.describe_listen()} → {self.describe_target()}"
+            f"（允许：{self.describe_allow()}）",
+        )
+        return True
+
+    def stop(self) -> None:
+        server, thread = self.server, self.thread
+        self.server = None
+        self.thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+                server.server_close()
+            except Exception:  # noqa: BLE001 - shutdown must never raise
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=3)
+        log_line(self.name, "已停止")
+
+
+def parse_allow(raw: str) -> list[ipaddress._BaseNetwork]:
+    networks: list[ipaddress._BaseNetwork] = []
+    for item in str(raw or "").replace(";", ",").split(","):
+        item = item.strip()
+        if not item:
+            continue
+        networks.append(ipaddress.ip_network(item, strict=False))
+    return networks
+
+
+def probe_mcp(listen_host: str, listen_port: int, timeout: float = 8.0) -> tuple[bool, str]:
+    """Send an MCP initialize through the relay and report the server name."""
+    host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
+    payload = json.dumps(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": {"name": "relay-gui", "version": "1"},
+            },
+        }
+    ).encode()
+    conn = HTTPConnection(host, listen_port, timeout=timeout)
+    try:
+        conn.request(
+            "POST",
+            "/mcp",
+            body=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json, text/event-stream"},
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+    except Exception as exc:  # noqa: BLE001 - report anything as a failed probe
+        return False, str(exc)
+    finally:
+        conn.close()
+
+    if resp.status != 200:
+        return False, f"HTTP {resp.status}"
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            raw = line[5:].strip()
+            break
+    try:
+        data = json.loads(raw)
+    except Exception:  # noqa: BLE001
+        return False, "响应不是 JSON"
+    info = (data.get("result") or {}).get("serverInfo") or {}
+    return True, f"{info.get('name', '未知服务')} {info.get('version', '')}".strip()
+
+
+# --------------------------------------------------------------------------- GUI
+class RelayDialog(tk.Toplevel):
+    """Add or edit one relay."""
+
+    def __init__(self, master, initial: dict | None = None, taken_ports: set[int] | None = None):
+        super().__init__(master)
+        self.title("编辑中继" if initial else "添加中继")
+        self.resizable(False, False)
+        self.transient(master)
+        self.result: dict | None = None
+        self.taken_ports = taken_ports or set()
+
+        data = dict(initial or {})
+        self.vars = {
+            "name": tk.StringVar(value=data.get("name", "")),
+            "listen_host": tk.StringVar(value=data.get("listen_host", "0.0.0.0")),
+            "listen_port": tk.StringVar(value=str(data.get("listen_port", ""))),
+            "target_host": tk.StringVar(value=data.get("target_host", "127.0.0.1")),
+            "target_port": tk.StringVar(value=str(data.get("target_port", ""))),
+            "allow": tk.StringVar(value=data.get("allow", "")),
+        }
+
+        rows = [
+            ("名称", "name", "例如 Reqable / Yakit，只用于显示"),
+            ("监听地址", "listen_host", "0.0.0.0 表示所有网卡"),
+            ("监听端口", "listen_port", "局域网客户端连接这个端口"),
+            ("目标地址", "target_host", "MCP 服务所在地址，通常是 127.0.0.1"),
+            ("目标端口", "target_port", "Reqable 9000 / Yakit 11432"),
+            ("允许来源", "allow", "逗号分隔的 IP 或网段，留空表示任何人"),
+        ]
+        body = ttk.Frame(self, padding=14)
+        body.pack(fill="both", expand=True)
+        for index, (label, key, hint) in enumerate(rows):
+            ttk.Label(body, text=label).grid(row=index, column=0, sticky="w", pady=4)
+            ttk.Entry(body, textvariable=self.vars[key], width=26).grid(
+                row=index, column=1, sticky="ew", pady=4, padx=(8, 8)
+            )
+            ttk.Label(body, text=hint, foreground="#777").grid(row=index, column=2, sticky="w")
+        body.columnconfigure(1, weight=1)
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=len(rows), column=0, columnspan=3, sticky="e", pady=(12, 0))
+        ttk.Button(buttons, text="取消", command=self.destroy).pack(side="right")
+        ttk.Button(buttons, text="确定", command=self.on_ok).pack(side="right", padx=(0, 8))
+        self.bind("<Return>", lambda _event: self.on_ok())
+        self.bind("<Escape>", lambda _event: self.destroy())
+        self.grab_set()
+
+    def on_ok(self) -> None:
+        name = self.vars["name"].get().strip() or f"relay-{self.vars['listen_port'].get().strip()}"
+        try:
+            listen_port = int(self.vars["listen_port"].get().strip())
+            target_port = int(self.vars["target_port"].get().strip())
+        except ValueError:
+            messagebox.showerror("参数错误", "端口必须是数字", parent=self)
+            return
+        if not 1 <= listen_port <= 65535 or not 1 <= target_port <= 65535:
+            messagebox.showerror("参数错误", "端口必须在 1-65535 之间", parent=self)
+            return
+        if listen_port in self.taken_ports:
+            messagebox.showerror("参数错误", f"监听端口 {listen_port} 已被其它中继占用", parent=self)
+            return
+        allow_raw = self.vars["allow"].get().strip()
+        try:
+            parse_allow(allow_raw)
+        except ValueError as exc:
+            messagebox.showerror("参数错误", f"允许来源格式不对：{exc}", parent=self)
+            return
+        host = self.vars["target_host"].get().strip() or "127.0.0.1"
+        self.result = {
+            "name": name,
+            "listen_host": self.vars["listen_host"].get().strip() or "0.0.0.0",
+            "listen_port": listen_port,
+            "target_host": host,
+            "target_port": target_port,
+            "allow": allow_raw,
+        }
+        self.destroy()
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(APP_TITLE)
+        self.geometry("900x560")
+        self.minsize(760, 440)
+
+        self.instances: dict[str, RelayInstance] = {}
+        self.configs: list[dict] = load_configs()
+
+        self._build_ui()
+        self._rebuild_rows()
+        self.after(200, self._drain_log)
+
+    # -- layout
+    def _build_ui(self) -> None:
+        toolbar = ttk.Frame(self, padding=(10, 8))
+        toolbar.pack(fill="x")
+        ttk.Button(toolbar, text="添加", command=self.add_relay).pack(side="left")
+        ttk.Button(toolbar, text="编辑", command=self.edit_relay).pack(side="left", padx=6)
+        ttk.Button(toolbar, text="删除", command=self.delete_relay).pack(side="left")
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(toolbar, text="启动", command=self.start_selected).pack(side="left")
+        ttk.Button(toolbar, text="停止", command=self.stop_selected).pack(side="left", padx=6)
+        ttk.Button(toolbar, text="测试连通", command=self.test_selected).pack(side="left")
+        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
+        ttk.Button(toolbar, text="全部停止", command=self.stop_all).pack(side="left", padx=6)
+
+        columns = ("name", "listen", "target", "allow", "state")
+        self.tree = ttk.Treeview(self, columns=columns, show="headings", height=8)
+        headings = {
+            "name": ("名称", 120),
+            "listen": ("监听地址", 170),
+            "target": ("目标地址", 170),
+            "allow": ("允许来源", 230),
+            "state": ("状态", 90),
+        }
+        for key, (label, width) in headings.items():
+            self.tree.heading(key, text=label)
+            self.tree.column(key, width=width, anchor="w")
+        self.tree.pack(fill="x", padx=10)
+        self.tree.bind("<Double-1>", lambda _e: self.edit_relay())
+
+        log_frame = ttk.LabelFrame(self, text="运行日志", padding=8)
+        log_frame.pack(fill="both", expand=True, padx=10, pady=(10, 6))
+        self.log = ScrolledText(log_frame, height=12, state="disabled", wrap="none")
+        self.log.pack(fill="both", expand=True)
+        for tag, colour in (("info", "#1a7f37"), ("warn", "#a15c00"), ("err", "#b42318")):
+            self.log.tag_config(tag, foreground=colour)
+
+        status = ttk.Frame(self, padding=(10, 0, 10, 8))
+        status.pack(fill="x")
+        self.status_var = tk.StringVar(value="就绪")
+        ttk.Label(status, textvariable=self.status_var, foreground="#555").pack(side="left")
+        ttk.Label(status, text=f"配置：{CONFIG_PATH}", foreground="#999").pack(side="right")
+
+    # -- helpers
+    def selected_index(self) -> int | None:
+        selection = self.tree.selection()
+        if not selection:
+            return None
+        return int(selection[0])
+
+    def append_log(self, name: str, text: str) -> None:
+        stamp = time.strftime("%H:%M:%S")
+        self.log.configure(state="normal")
+        tag = "err" if "失败" in text or "无法" in text else "info"
+        self.log.insert("end", f"[{stamp}] {name}: {text}\n", tag)
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+    def _drain_log(self) -> None:
+        try:
+            while True:
+                name, text, _ts = log_queue.get_nowait()
+                self.append_log(name, text)
+                try:
+                    with open(LOG_PATH, "a", encoding="utf-8") as handle:
+                        handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} [{name}] {text}\n")
+                except OSError:
+                    pass
+        except queue.Empty:
+            pass
+        self._refresh_states()
+        self.after(300, self._drain_log)
+
+    def _rebuild_rows(self) -> None:
+        for item in self.tree.get_children():
+            self.tree.delete(item)
+        for index, cfg in enumerate(self.configs):
+            instance = self.instances.get(cfg["name"])
+            state = "运行中" if instance and instance.running else "已停止"
+            self.tree.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(
+                    cfg["name"],
+                    f"{cfg['listen_host']}:{cfg['listen_port']}",
+                    f"{cfg['target_host']}:{cfg['target_port']}",
+                    cfg["allow"] or "任何人",
+                    state,
+                ),
+            )
+        save_configs(self.configs)
+
+    def _refresh_states(self) -> None:
+        for index, cfg in enumerate(self.configs):
+            iid = str(index)
+            if not self.tree.exists(iid):
+                continue
+            instance = self.instances.get(cfg["name"])
+            state = "运行中" if instance and instance.running else "已停止"
+            current = self.tree.item(iid, "values")
+            if current and current[4] != state:
+                self.tree.item(iid, values=(*current[:4], state))
+        running = sum(1 for cfg in self.configs if self.instances.get(cfg["name"], None) and self.instances[cfg["name"]].running)
+        self.status_var.set(f"运行中 {running} / 共 {len(self.configs)} 个中继")
+
+    # -- actions
+    def add_relay(self) -> None:
+        taken = {cfg["listen_port"] for cfg in self.configs}
+        dialog = RelayDialog(self, None, taken)
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        self.configs.append(dialog.result)
+        self._rebuild_rows()
+
+    def edit_relay(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        cfg = self.configs[index]
+        instance = self.instances.get(cfg["name"])
+        if instance and instance.running:
+            messagebox.showinfo("提示", "请先停止这个中继再修改配置")
+            return
+        taken = {c["listen_port"] for i, c in enumerate(self.configs) if i != index}
+        dialog = RelayDialog(self, cfg, taken)
+        self.wait_window(dialog)
+        if not dialog.result:
+            return
+        self.instances.pop(cfg["name"], None)
+        self.configs[index] = dialog.result
+        self._rebuild_rows()
+
+    def delete_relay(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        cfg = self.configs[index]
+        instance = self.instances.get(cfg["name"])
+        if instance and instance.running:
+            messagebox.showinfo("提示", "请先停止这个中继再删除")
+            return
+        if not messagebox.askyesno("确认", f"删除中继「{cfg['name']}」？"):
+            return
+        self.instances.pop(cfg["name"], None)
+        del self.configs[index]
+        self._rebuild_rows()
+
+    def start_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        self._start(self.configs[index])
+
+    def stop_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        instance = self.instances.get(self.configs[index]["name"])
+        if instance:
+            instance.stop()
+
+    def start_all(self) -> None:
+        for cfg in self.configs:
+            self._start(cfg)
+
+    def stop_all(self) -> None:
+        for instance in list(self.instances.values()):
+            instance.stop()
+
+    def _start(self, cfg: dict) -> None:
+        name = cfg["name"]
+        instance = self.instances.get(name)
+        if instance is None:
+            instance = RelayInstance(cfg)
+            self.instances[name] = instance
+        if instance.start():
+            ok, detail = probe_mcp(cfg["listen_host"], cfg["listen_port"])
+            log_line(name, ("握手成功：" if ok else "握手未通过：") + detail)
+        self._refresh_states()
+
+    def test_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        cfg = self.configs[index]
+        ok, detail = probe_mcp(cfg["listen_host"], cfg["listen_port"])
+        instance = self.instances.get(cfg["name"])
+        if not ok and not (instance and instance.running):
+            messagebox.showwarning("未启动", "这个中继还没运行，先点「启动」。")
+            return
+        messagebox.showinfo("测试结果", ("连接成功\n\n" if ok else "失败\n\n") + detail)
+
+    def on_close(self) -> None:
+        self.stop_all()
+        self.destroy()
+
+
+def load_configs() -> list[dict]:
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as handle:
+                data = json.load(handle)
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict) and item.get("name")]
+        except (OSError, json.JSONDecodeError):
+            pass
+    return [dict(item) for item in DEFAULT_RELAYS]
+
+
+def save_configs(configs: list[dict]) -> None:
+    try:
+        with open(CONFIG_PATH, "w", encoding="utf-8") as handle:
+            json.dump(configs, handle, ensure_ascii=False, indent=2)
+    except OSError:
+        pass
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO)
+    app = App()
+    app.protocol("WM_DELETE_WINDOW", app.on_close)
+    app.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
