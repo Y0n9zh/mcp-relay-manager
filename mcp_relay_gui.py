@@ -747,6 +747,105 @@ def open_firewall_ports(ports: list[int], verbose: bool = False) -> tuple[bool, 
         return False, f"调用失败：{exc}"
 
 
+def _mcp_call(host: str, port: int, payload: dict, session: str | None,
+              token: str, timeout: float) -> tuple[int, dict | None, str | None, str]:
+    """POST one JSON-RPC message and return (status, json, session, raw)."""
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json, text/event-stream",
+    }
+    if token:
+        headers["Authorization"] = token if token.lower().startswith("bearer ") else f"Bearer {token}"
+    if session:
+        headers["mcp-session-id"] = session
+    conn = HTTPConnection(host, port, timeout=timeout)
+    try:
+        conn.request("POST", "/mcp", body=json.dumps(payload), headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", "replace")
+        status = resp.status
+        new_session = resp.getheader("mcp-session-id")
+    finally:
+        conn.close()
+
+    data = None
+    for line in raw.splitlines():
+        if line.startswith("data:"):
+            try:
+                data = json.loads(line[5:].strip())
+                break
+            except Exception:  # noqa: BLE001
+                continue
+    if data is None and raw.strip():
+        try:
+            data = json.loads(raw)
+        except Exception:  # noqa: BLE001
+            data = None
+    return status, data, new_session, raw
+
+
+def self_test(listen_host: str, listen_port: int, token: str = "",
+              timeout: float = 15.0) -> dict:
+    """Run a full MCP session through the relay.
+
+    initialize alone only proves the port answers; a server that needs a token
+    still fails afterwards. Listing the tools is the cheapest proof that the
+    relay really carries usable traffic, so that is what "usable" means here.
+    """
+    host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
+    result = {"ok": False, "stage": "连接", "detail": "", "tools": 0, "server": ""}
+    session = None
+    try:
+        status, data, session, _ = _mcp_call(
+            host, listen_port,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+             "params": {"protocolVersion": "2024-11-05", "capabilities": {},
+                        "clientInfo": {"name": "relay-gui", "version": "1"}}},
+            None, token, timeout)
+        if status == 401:
+            result.update(stage="鉴权", detail="401 需要令牌（可在此行填测试令牌）")
+            return result
+        if status != 200 or not data:
+            result.update(stage="握手", detail=f"HTTP {status}")
+            return result
+        info = (data.get("result") or {}).get("serverInfo") or {}
+        result["server"] = " ".join(
+            str(x) for x in (info.get("name"), info.get("version")) if x
+        )
+
+        result["stage"] = "初始化"
+        status, _, session2, _ = _mcp_call(
+            host, listen_port,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            session, token, timeout)
+        session = session2 or session
+        if status not in (200, 202, 204):
+            result["detail"] = f"notifications/initialized 返回 HTTP {status}"
+            return result
+
+        result["stage"] = "列工具"
+        status, data, _, _ = _mcp_call(
+            host, listen_port,
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            session, token, timeout + 10)
+        if status != 200 or not data:
+            result["detail"] = f"tools/list 返回 HTTP {status}"
+            return result
+        tools = (data.get("result") or {}).get("tools") or []
+        result["tools"] = len(tools)
+        result.update(ok=True, stage="完成", detail=f"{len(tools)} 个工具")
+        return result
+    except Exception as exc:  # noqa: BLE001 - a failed self-test is a result, not a crash
+        result["detail"] = str(exc)
+        return result
+    finally:
+        if session:
+            try:
+                _mcp_call(host, listen_port, {}, session, token, 3.0)
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def probe_mcp(listen_host: str, listen_port: int, timeout: float = 8.0) -> tuple[bool, str]:
     """Send an MCP initialize through the relay and report the server name."""
     host = "127.0.0.1" if listen_host in ("0.0.0.0", "", "::") else listen_host
@@ -820,6 +919,7 @@ class RelayDialog(tk.Toplevel):
             ("目标地址", "target_host", "MCP 服务所在地址，通常是 127.0.0.1"),
             ("目标端口", "target_port", "Reqable 9000 / Yakit 11432"),
             ("允许来源", "allow", "逗号分隔的 IP 或网段，留空表示任何人；本机回环始终允许"),
+            ("测试令牌", "probe_token", "可选，仅用于启动后的自检；Reqable 需要它才能验证"),
         ]
         body = ttk.Frame(self, padding=14)
         body.pack(fill="both", expand=True)
@@ -911,16 +1011,17 @@ class App(tk.Tk):
         ttk.Button(toolbar, text="全部启动", command=self.start_all).pack(side="left")
         ttk.Button(toolbar, text="全部停止", command=self.stop_all).pack(side="left", padx=6)
 
-        columns = ("name", "listen", "port_state", "target", "target_state", "allow", "state")
+        columns = ("name", "listen", "port_state", "target", "target_state", "allow", "self_test", "state")
         self.tree = ttk.Treeview(self, columns=columns, show="headings", height=8)
         headings = {
-            "name": ("名称", 100),
-            "listen": ("监听地址", 150),
-            "port_state": ("本地端口", 130),
-            "target": ("目标地址", 150),
-            "target_state": ("目标状态", 120),
-            "allow": ("允许来源", 190),
-            "state": ("状态", 80),
+            "name": ("名称", 86),
+            "listen": ("监听地址", 132),
+            "port_state": ("本地端口", 128),
+            "target": ("目标地址", 132),
+            "target_state": ("目标状态", 96),
+            "allow": ("允许来源", 104),
+            "self_test": ("自检", 132),
+            "state": ("状态", 72),
         }
         for key, (label, width) in headings.items():
             self.tree.heading(key, text=label, anchor="center")
@@ -986,6 +1087,7 @@ class App(tk.Tk):
         check = self.checks.get(cfg["name"]) or {}
         port_text = check.get("listen_text") or "未检查"
         target_text = check.get("target_text") or "未检查"
+        test_text = check.get("self_test") or "—"
         return (
             cfg["name"],
             f"{cfg['listen_host']}:{cfg['listen_port']}",
@@ -993,6 +1095,7 @@ class App(tk.Tk):
             f"{cfg['target_host']}:{cfg['target_port']}",
             target_text,
             cfg["allow"] or "任何人",
+            test_text,
             state,
         )
 
@@ -1086,7 +1189,12 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _apply_check(self, name: str, result: dict) -> None:
-        self.checks[name] = result
+        # Merge instead of replacing: the self-test writes its own field and the
+        # two arrive independently, so a plain assignment would drop whichever
+        # finished first.
+        merged = dict(self.checks.get(name) or {})
+        merged.update(result)
+        self.checks[name] = merged
         if not result.get("target_ok"):
             log_line(name, f"目标 {self._target_of(name)} 不可达：{result.get('target_text')}")
         elif not result.get("listen_ok"):
@@ -1155,9 +1263,12 @@ class App(tk.Tk):
         if index is None:
             messagebox.showinfo("提示", "先选中一行")
             return
-        instance = self.instances.get(self.configs[index]["name"])
+        name = self.configs[index]["name"]
+        instance = self.instances.get(name)
         if instance:
             instance.stop()
+            # The old self-test no longer describes anything once it stops.
+            (self.checks.get(name) or {}).pop("self_test", None)
 
     def start_all(self) -> None:
         for cfg in self.configs:
@@ -1177,12 +1288,62 @@ class App(tk.Tk):
             target_ok, target_detail = check_target(cfg["target_host"], cfg["target_port"])
             if not target_ok:
                 log_line(name, f"目标 {cfg['target_host']}:{cfg['target_port']} 当前不可达（{target_detail}）")
-            ok, detail = probe_mcp(cfg["listen_host"], cfg["listen_port"])
-            log_line(name, ("握手成功：" if ok else "握手未通过：") + detail)
+            # A relay that listens is not yet a relay that works: run a real
+            # MCP session so the state column reflects actual usability.
+            self._run_self_test(cfg)
         else:
             messagebox.showerror("启动失败", instance.error or "未知错误")
         self._check_one(cfg)
         self._refresh_states()
+
+    def _run_self_test(self, cfg: dict) -> None:
+        name = cfg["name"]
+        self.checks.setdefault(name, {})["self_test"] = "检测中…"
+        token = (cfg.get("probe_token") or "").strip()
+
+        def worker() -> None:
+            result = self_test(cfg["listen_host"], int(cfg["listen_port"]), token)
+            if result["ok"]:
+                detail = f"✔ {result['tools']} 个工具"
+                log_line(name, f"自检通过：{result['server'] or 'MCP 服务'}，{result['tools']} 个工具，链路可用")
+            elif result["stage"] == "鉴权" and not token:
+                detail = "— 需令牌"
+                log_line(name, "自检跳过：服务要求鉴权，填「测试令牌」后可验证（不影响正常转发）")
+            elif result["stage"] == "鉴权":
+                detail = "✘ 令牌无效"
+                log_line(name, "自检失败：令牌被拒绝，请检查「测试令牌」")
+            else:
+                detail = "✘ " + (result["detail"] or result["stage"])
+                log_line(name, f"自检失败（{result['stage']}）：{result['detail']}")
+            self.checks.setdefault(name, {})["self_test"] = detail
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def test_selected(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            messagebox.showinfo("提示", "先选中一行")
+            return
+        cfg = self.configs[index]
+        instance = self.instances.get(cfg["name"])
+        if not (instance and instance.running):
+            messagebox.showwarning("未启动", "这个中继还没运行，先点「启动」。")
+            return
+        self._run_self_test(cfg)
+
+        def watch() -> None:
+            text = (self.checks.get(cfg["name"]) or {}).get("self_test", "")
+            if text.startswith("检测中"):
+                self.after(400, watch)
+                return
+            ok = text.startswith("✔")
+            messagebox.showinfo(
+                "自检结果",
+                f"{cfg['name']}\n\n" + ("链路可用\n\n" if ok else "不可用\n\n") + text.lstrip("✔✘ "),
+                parent=self,
+            )
+
+        self.after(600, watch)
 
     def test_selected(self) -> None:
         index = self.selected_index()
