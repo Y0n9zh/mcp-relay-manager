@@ -364,7 +364,10 @@ def header_value(header_lines: list[bytes], name: str) -> str:
 
 class RelayServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind a port another one is
+    # already serving, which silently steals traffic: keep it for POSIX only,
+    # where it merely allows quick restarts after a TIME_WAIT.
+    allow_reuse_address = os.name != "nt"
 
     def handle_error(self, request, client_address):
         # One misbehaving client must not take the relay down.
